@@ -67,3 +67,9 @@ variable "node_groups" {
     instance_type = string
   }))
 }
+
+variable "excluded_az_ids" {
+  description = "A list of availability zone IDs to exclude from the VPC"
+  type        = list(string)
+  default     = []
+}

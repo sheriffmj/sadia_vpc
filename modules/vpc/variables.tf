@@ -53,3 +53,9 @@ variable "endpoint_client_security_group_ids" {
   default     = {}
 }
 
+variable "excluded_az_ids" {
+  description = "A list of availability zone IDs to exclude from the VPC"
+  type        = list(string)
+  default     = []
+}
+
