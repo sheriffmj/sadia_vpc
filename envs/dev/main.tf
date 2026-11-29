@@ -5,6 +5,7 @@ module "vpc" {
   availability_zone_count            = var.availability_zone_count
   vpc_cidr                           = var.vpc_cidr
   endpoint_client_security_group_ids = {}
+  excluded_az_ids                    = var.excluded_az_ids
 }
 
 module "eks" {

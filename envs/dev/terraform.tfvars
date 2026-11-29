@@ -7,12 +7,13 @@ owner                   = "Palmer"
 kubernetes_version      = "1.37"
 node_groups = {
   main = {
-    desired_size  = 9
+    desired_size  = 3
     max_size      = 12
-    min_size      = 9
+    min_size      = 3
     instance_type = "m5.xlarge"
   }
 }
 retention_in_days         = 90
 enabled_cluster_log_types = ["api", "audit", "authenticator", "controllerManager", "scheduler"]
 nodes_ami_type            = "AL2023_x86_64_STANDARD"
+excluded_az_ids           = ["use1-az3"] # Exclude specific availability zones by their IDs
