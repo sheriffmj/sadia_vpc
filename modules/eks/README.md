@@ -78,8 +78,8 @@ module "eks" {
   node_groups = {
     main = {
       instance_type = "m5.xlarge"
-      desired_size  = 9
-      min_size      = 9
+      desired_size  = 3
+      min_size      = 3
       max_size      = 12
     }
   }
@@ -156,4 +156,4 @@ Things a caller can't change without editing the module yet:
 - **The cluster SG allows all outbound**, so no egress rules are needed here.
 - **EKS can recreate the log group during destroy.** It writes a last batch of logs while shutting down, after Terraform has deleted the group. The next apply then fails with "log group already exists". The destroy workflow deletes it as a final step.
 - **Provider floor is `>= 5.40`** because of access entries.
-- **tfsec:** no KMS encryption for secrets or the log group yet. The control plane logging finding is a false positive (it can't see the variable through the module call).
+- **Trivy:** AWS-0039 flags that Kubernetes secrets aren't encrypted with a KMS key yet, which is planned. AWS-0040 and AWS-0041 (public endpoint, public CIDR) are accepted on purpose, since public access is limited to my /32. The log group isn't KMS-encrypted yet either.

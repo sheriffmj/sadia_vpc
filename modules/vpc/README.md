@@ -7,7 +7,8 @@ Built to host EKS, but any workload in the private subnets can use it by bringin
 ## Reusable
 
 - No provider or backend config. Region, tags and state come from the caller. The region is read from the caller's provider (`data "aws_region"`), so there's no region input to get wrong.
-- Nothing hardcoded. Subnet CIDRs are computed from `vpc_cidr` with fixed offsets, so 1 to 6 AZs work without code changes, and adding an AZ never moves existing subnets.
+- Nothing hardcoded. Subnet CIDRs are computed from `vpc_cidr` with fixed offsets, so 1 to 5 AZs work without code changes, and adding an AZ never moves existing subnets.
+- AZs to skip are an input (`excluded_az_ids`), set by the caller for their region.
 - It doesn't know about EKS or any other workload. It creates security groups only for what it owns (the endpoints). Each workload brings its own security group and plugs into the endpoints through `endpoint_client_security_group_ids`.
 - The endpoint list is an input.
 
@@ -21,7 +22,11 @@ Trade-off: the private tier uses a much bigger share of the VPC, so the layout a
 
 **Fixed subnet offsets, sized for 6 AZs.**
 Why: the original offsets came from the AZ count, so adding an AZ shifted every private and DB CIDR and replaced those subnets. That didn't matter much for a few EC2 instances, but on EKS those subnets hold the nodes, the control plane ENIs and the endpoint ENIs. Fixed offsets mean adding an AZ only adds subnets, which also made room for the bigger private tier without overlaps.
-Trade-off: address space is reserved for AZs you may never use (cheap on a /16), and the AZ count is capped at 6.
+Trade-off: address space is reserved for AZs you may never use (cheap on a /16). The layout has room for 6 AZs.
+
+**AZs excluded by ID, as an input.**
+Why: EKS doesn't allow cluster subnets in some AZs (`use1-az3` in us-east-1, `usw1-az2` in us-west-1, `cac1-az3` in ca-central-1). AWS shuffles AZ names between accounts but not AZ IDs, so excluding by name could skip the wrong one. The default is an empty list, so the module stays region-neutral and the environment decides what to skip.
+Trade-off: the AZ count validation stops at 5, which matches us-east-1 after the exclusion but is stricter than some regions need. A precondition that compares the count to the AZs actually available would make it region-neutral.
 
 **Endpoints instead of NAT.**
 Why: no egress path means no data exfiltration route and a smaller attack surface. The S3 gateway endpoint is free and carries ECR image layers, so pulls don't cost endpoint traffic.
@@ -91,7 +96,7 @@ How it fits:
 Rules:
 
 - **`vpc_cidr` must be a /16.** The offsets assume it. A smaller VPC would make the tiers overlap. Validated in `variables.tf`, so anything else fails at plan.
-- **`availability_zone_count` must be 1 to 6.** A 7th AZ would push public into the DB range. Also validated, so the mistake fails at plan instead of as overlapping subnets.
+- **`availability_zone_count` must be 1 to 5.** The layout has room for 6 (a 7th would push public into the DB range), but us-east-1 only has 5 AZs EKS can use once `use1-az3` is excluded. Validated, so the mistake fails at plan.
 - **Adding an AZ is safe.** Removing one still deletes that AZ's subnets and everything in them.
 
 ## Security groups
@@ -109,6 +114,7 @@ module "vpc" {
 
   project_name            = var.project_name
   availability_zone_count = 3
+  excluded_az_ids         = ["use1-az3"]
   vpc_cidr                = "10.0.0.0/16"
 }
 ```
@@ -118,7 +124,8 @@ module "vpc" {
 | Name | Type | Default | Description |
 |---|---|---|---|
 | `project_name` | string | required | Prefix for every resource name |
-| `availability_zone_count` | number | required | Number of AZs to spread across (1–6) |
+| `availability_zone_count` | number | required | Number of AZs to spread across (1–5) |
+| `excluded_az_ids` | list(string) | `[]` | AZ IDs to skip, for example `["use1-az3"]` |
 | `vpc_cidr` | string | required | VPC CIDR block (a /16) |
 | `interface_endpoints_services` | list(string) | 9 services above | Service names after `com.amazonaws.<region>.` |
 | `endpoint_client_security_group_ids` | map(string) | `{}` | Client name => SG ID allowed 443 to the endpoints |
@@ -171,7 +178,7 @@ Don't pass the EKS cluster SG here. The EKS module adds its own rule, and passin
 
 - **No internet from private subnets.** Images have to come from ECR, and third-party APIs aren't reachable.
 - **Cost scales with AZs.** Each interface endpoint has an ENI per AZ: 9 services × 3 AZs = 27 ENIs billed hourly.
-- **Some endpoints aren't available in every AZ.** If one fails with an AZ error, that's the cause.
+- **Some endpoints and instance types aren't available in every AZ.** If something fails with an AZ error, check the AZ first, and add it to `excluded_az_ids` if needed.
 - **Add endpoints as add-ons need them.** `elasticloadbalancing` for the Load Balancer Controller, `autoscaling` for an autoscaler, `sqs` and `pricing` for Karpenter.
 - `map_public_ip_on_launch = false` on public subnets.
 - **Adding a database later:** put it in the DB subnets with the DB subnet group, in its own module that creates its security group allowing the EKS cluster SG on the database port.
