@@ -1,8 +1,16 @@
 # sadia
 
-A private EKS platform on AWS, built with Terraform.
+A private Kubernetes platform on AWS, built from my own reusable Terraform modules.
 
-No NAT gateway and no internet route from the private subnets. Everything reaches AWS through VPC endpoints.
+Nothing in the private subnets can reach the internet. There's no NAT gateway and no internet route, and the nodes talk to AWS only through VPC endpoints. It's the kind of locked-down network a bank or other regulated company would run Kubernetes in.
+
+**At a glance**
+
+- **Network:** a 3-AZ VPC with zero egress, 9 interface endpoints and an S3 gateway endpoint
+- **Cluster:** EKS with the API locked to my IP, managed node groups on AL2023, and access granted explicitly
+- **Code:** two reusable modules (`vpc`, `eks`). Environments only hold values
+- **CI/CD:** GitHub Actions with OIDC and no stored keys. Every PR gets a plan and a Trivy scan, deploys wait for my approval, and `main` only changes through a PR with a passing plan
+- **Status:** the infrastructure and pipeline are done. Next is getting images in through ECR, autoscaling, and then a sample microservices app (Bank of Anthos)
 
 ![Architecture](docs/architecture.png)
 
@@ -18,7 +26,7 @@ sadia/
 
 ## Reusable by design
 
-Defaults live in modules, decisions live in the environment. Modules have no provider or backend config, and every setting (names, CIDRs, AZs, version, node groups, admin) is a variable. Going from 2 × t3.medium to 9 × m5.xlarge was a tfvars change only, and node groups are a map, so adding a group is a tfvars entry too. The region is set once, on the provider, and both modules read it from there.
+Defaults live in modules, decisions live in the environment. Modules have no provider or backend config, and every setting (names, CIDRs, AZs, version, node groups, admin) is a variable. Going from 2 × t3.medium to 9 × m5.xlarge, and later back down to 3, was a tfvars change only, and node groups are a map, so adding a group is a tfvars entry too. The region is set once, on the provider, and both modules read it from there.
 
 A new environment is a copy of `envs/dev` with its own state key and tfvars.
 
@@ -56,6 +64,10 @@ Trade-off: the apply role still has broad permissions. Scoping it down to what T
 **Admin IPs masked in CI logs.**
 Why: GitHub only hides a secret when its exact value appears in the log. `ADMIN_CIDRS` is a list, but plan and Trivy print the bare IP, so it showed up in public logs. Each workflow now pulls the IPs out of the secret and masks them before anything runs.
 
+**`main` is protected by a ruleset.**
+Why: changes only reach `main` through a PR, the `terraform-plan` check has to pass first, and force pushes and deletions are blocked. The plan runs on every PR, docs included, so the required check always reports and a README-only PR can't get stuck waiting for it.
+Trade-off: the ruleset doesn't require a reviewer's approval, because GitHub won't let me approve my own PRs. The approval gate on the deploy covers that for now.
+
 **Trivy action pinned to a commit SHA, not a tag.**
 Why: in March 2026, attackers moved most of `trivy-action`'s version tags to malicious commits that stole CI secrets. A tag can be moved, but a SHA can't, so the code that runs is the code I checked.
 
@@ -74,7 +86,7 @@ Why: the lock file pins the exact provider build, so every machine and CI run ge
 - Bootstrap admin off, admin granted explicitly through `admin_principal_arn`
 - Kept SSM on nodes, the only way in when a node won't join
 - Lock file committed, `terraform.tfvars` committed with non-sensitive values only, IP and ARN in a gitignored `secrets.auto.tfvars` (GitHub secrets in CI)
-- Ran tfsec, first apply locally, then scaled dev to 9 × m5.xlarge (min 9, max 12)
+- Ran tfsec (later replaced by Trivy in CI), first apply locally, then scaled dev to 9 × m5.xlarge (min 9, max 12)
 - Node groups turned into a map (`node_groups`), so callers can define any number of groups in tfvars
 - IAM role names include the region, so the same project can deploy to a second region without name collisions
 - Both modules read the region from the provider instead of taking an `aws_region` input
@@ -89,6 +101,9 @@ Why: the lock file pins the exact provider build, so every machine and CI run ge
 - Found the repo uses GitHub's newer immutable subject format (`owner@id/repo@id`), so trust policies now match the IDs, not just the names
 - Split CI into two roles: a read-only plan role trusted only by PR runs, and the apply role trusted only by the `dev` environment. Tested both with real runs
 - Small fixes from the first deploys: the destroy workflow deletes the EKS log group if EKS recreated it, node groups fail after 25 minutes instead of 60, the unused `inbound_web_cidr` input (left from the old ALB security group) is gone, and the VPC module rejects AZ counts outside 1–6 and CIDRs that aren't a /16
+- EKS doesn't allow cluster subnets in `use1-az3`. The VPC module now takes an `excluded_az_ids` input, and dev excludes that AZ by ID (AZ names map to different AZs in different accounts). That leaves 5 usable AZs in us-east-1, so the AZ count is now capped at 5
+- Sized dev for actual load: the node group went from min 9 to min 3 and desired 3, with max 12 kept for an autoscaler later. That cut the running cost by more than half
+- Protected `main` with a ruleset: PR-only merges, a required `terraform-plan` check, and no force pushes or deletions. Removed `paths-ignore` from the plan workflow so docs PRs still get the check. Tested it with a direct push to `main`, which GitHub rejected
 
 ## Run it
 
@@ -98,13 +113,13 @@ terraform init && terraform plan && terraform apply
 aws eks update-kubeconfig --name $(terraform output -raw eks_cluster_name) --region us-east-1
 ```
 
-Destroy when done. The stack is about $2.10/hr (nodes, 27 endpoint ENIs, control plane).
+Destroy when done. The stack is about $0.95/hr: 3 × m5.xlarge (about $0.58), 27 endpoint ENIs (about $0.27) and the control plane ($0.10).
 
 ## CI/CD
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| Plan | PR to `main` | fmt check, validate, plan, Trivy scan of the plan |
+| Plan | Every PR to `main` (required check) | fmt check, validate, plan, Trivy scan of the plan |
 | Deploy | Merge to `main` (or manual), then approval in the `dev` environment | plan and apply |
 | Destroy | Manual, type `yes`, then approval in the `dev` environment | destroy plan and apply |
 
@@ -142,13 +157,15 @@ The infrastructure is up. Next is making the cluster something you'd actually ru
 - ~~Separate plan and apply roles, OIDC trust scoped to exact subjects~~ done
 - Concurrency guard and fmt check on deploy
 - Scope the apply role's permissions down from admin
-- Branch protection on `main` (PR and passing plan required)
+- ~~Branch protection on `main` (PR and passing plan required)~~ done
+- Terraform tests for the modules, run in the plan workflow
+- A pre-deploy check script (vCPU quota, leftover EKS log group, AZ mapping)
 - Pin the remaining actions to commit SHAs
 - Switch Trivy to blocking (`exit-code: 1`) once KMS and flow logs are in, with a `.trivyignore` for the two accepted findings (public endpoint, single /32), and add the same scan to deploy as a last check
 - Turn the pipeline into a golden path: reusable workflows any environment calls in a few lines
 - GitOps (Argo CD or Flux) for app deploys, so CI never holds cluster credentials
 
 **Cluster hardening**
-- KMS encryption for secrets and the log group, VPC flow logs (tfsec findings)
+- KMS encryption for secrets (Trivy AWS-0039) and the log group, plus VPC flow logs
 - EKS Pod Identity or IRSA for workload AWS access (Pod Identity needs the `eks-auth` endpoint)
 - Network policies, Pod Security Standards, PDBs and topology spread constraints

@@ -4,7 +4,7 @@ The dev root module. Run `terraform` from here.
 
 This folder only holds values and wiring. All the logic is in the modules, so changing dev means changing `terraform.tfvars`.
 
-Currently: one node group, `main`, with **9 × m5.xlarge** across 3 AZs.
+Currently: one node group, `main`, with **3 × m5.xlarge**, one per AZ, and room to grow to 12. The AZ `use1-az3` is excluded.
 
 `aws_region` is only used by the provider. The modules read the region from the provider, so it's set in one place.
 
@@ -13,8 +13,12 @@ Currently: one node group, `main`, with **9 × m5.xlarge** across 3 AZs.
 **No defaults on any variable here.**
 Why: this is where decisions get made. A missing value fails at plan instead of silently using something out of date.
 
-**9 × m5.xlarge, 3 AZs, min 9 / max 12.**
-Why: about 3 nodes per AZ, so losing a node costs 1/9 of capacity, not 1/3. m5.xlarge raises the pod and CPU ceiling over smaller instances, so the cluster can absorb an AZ outage. Min 9 keeps that headroom from being scaled away, and max 12 leaves room in multiples of 3.
+**3 × m5.xlarge, 3 AZs, min 3 / max 12.**
+Why: sized for the load it actually has. Nothing runs on the cluster yet, so 9 nodes was paying for idle capacity. One node per AZ keeps the cluster up through an AZ outage, and max 12 leaves room for an autoscaler to add nodes under load.
+Trade-off: there's no autoscaler yet, so for now it's a fixed 3 nodes, and losing one costs a third of capacity. It ran at 9 × m5.xlarge (min 9) before, which is the sizing I'd use once real workloads are on it. Moving between the two is a tfvars change.
+
+**`use1-az3` excluded.**
+Why: EKS doesn't allow cluster subnets in that AZ in us-east-1. It's excluded by AZ ID, because names like `us-east-1e` point to different physical AZs in different AWS accounts.
 
 **`admin_cidrs` restricted to a single /32.**
 Why: the public API is only reachable from my IP. Everything else goes through the private endpoint.
@@ -40,14 +44,15 @@ environment               = "dev"
 owner                     = "your-name"
 project_name              = "my-project"
 availability_zone_count   = 3
+excluded_az_ids           = ["use1-az3"]
 vpc_cidr                  = "10.0.0.0/16"
 kubernetes_version        = "<supported version>"
 nodes_ami_type            = "AL2023_x86_64_STANDARD"
 node_groups = {
   main = {
     instance_type = "m5.xlarge"
-    desired_size  = 9
-    min_size      = 9
+    desired_size  = 3
+    min_size      = 3
     max_size      = 12
   }
 }
@@ -70,5 +75,6 @@ In CI, the same two values come from GitHub as `TF_VAR_admin_cidrs` (secret `ADM
 - `admin_cidrs = []` means a private API only, so no `kubectl` from home. Add your home IP (`["x.x.x.x/32"]`) so you can use your own terminal. Home IPs do change, so if you're having trouble getting in, check that first (`curl -s https://checkip.amazonaws.com`).
 - `desired_size` is ignored after the first apply. Changing a group's `instance_type`, or renaming its key (`main`), replaces that node group.
 - To add a node group, add another entry under `node_groups`. No module change needed.
-- Check your EC2 vCPU quota before scaling up (9 × m5.xlarge = 36 vCPU). New accounts can start at 32, which lets 8 nodes launch and leaves the node group stuck until it fails. Check it with `aws service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A`, and request an increase (this account is at 48, enough for `max_size` 12).
+- `availability_zone_count` can't go above 5 here: us-east-1 has 6 AZs, and `use1-az3` is excluded.
+- Check your EC2 vCPU quota before scaling up. 3 × m5.xlarge is 12 vCPU, but 9 is 36 and the full `max_size` of 12 is 48. New accounts can start at 32, which is how my first 9-node deploy got 8 nodes and then stuck until the node group failed. Check it with `aws service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A`, and request an increase (this account is at 48, enough for `max_size` 12).
 - If an apply fails with "log group already exists", EKS recreated `/aws/eks/<cluster>/cluster` during an earlier destroy. The destroy workflow now deletes it as its last step, but a destroy run locally doesn't, so delete it by hand and re-run.
