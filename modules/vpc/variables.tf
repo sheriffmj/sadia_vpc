@@ -7,15 +7,16 @@ variable "availability_zone_count" {
   description = "The number of availability zones to use"
   type        = number
 
-  # Subnet offsets are sized for 6 AZs (local.max_azs). A 7th AZ would
-  # push the public subnets into the DB range.
+  # Capped at 5: no AWS region currently has more than 5 AZs that EKS
+  # supports (us-east-1 has 6, but EKS disallows use1-az3).
+  # The subnet layout reserves room for 6 (local.max_azs = 6).
   validation {
     condition = (
       var.availability_zone_count >= 1 &&
-      var.availability_zone_count <= 6 &&
+      var.availability_zone_count <= 5 &&
       floor(var.availability_zone_count) == var.availability_zone_count
     )
-    error_message = "availability_zone_count must be a whole number from 1 to 6."
+    error_message = "availability_zone_count must be a whole number from 1 to 5."
   }
 }
 

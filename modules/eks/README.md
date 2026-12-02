@@ -155,5 +155,6 @@ Things a caller can't change without editing the module yet:
 - **Images must come from ECR.** Public registry pulls fail with `ImagePullBackOff`. The EKS add-ons pull from AWS-managed ECR, so they work.
 - **The cluster SG allows all outbound**, so no egress rules are needed here.
 - **EKS can recreate the log group during destroy.** It writes a last batch of logs while shutting down, after Terraform has deleted the group. The next apply then fails with "log group already exists". The destroy workflow deletes it as a final step.
-- **Provider floor is `>= 5.40`** because of access entries.
+- **AWS provider `>= 5.40, < 6.0`.** The floor is for access entries. The cap is there because v6 renames `data.aws_region.current.name` (used in the IAM role names) to `.region`, and the module hasn't been tested on v6 yet.
+- **No tests yet.** The VPC module has them. This module is next.
 - **Trivy:** AWS-0039 flags that Kubernetes secrets aren't encrypted with a KMS key yet, which is planned. AWS-0040 and AWS-0041 (public endpoint, public CIDR) are accepted on purpose, since public access is limited to my /32. The log group isn't KMS-encrypted yet either.

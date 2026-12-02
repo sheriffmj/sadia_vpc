@@ -20,7 +20,7 @@ Nothing in the private subnets can reach the internet. There's no NAT gateway an
 sadia/
 ├── envs/dev/        # backend, provider, tfvars, module calls
 └── modules/
-    ├── vpc/         # network, endpoints, security groups
+    ├── vpc/         # network, endpoints, security groups (+ tests/)
     └── eks/         # cluster, node groups, IAM, access
 ```
 
@@ -104,6 +104,9 @@ Why: the lock file pins the exact provider build, so every machine and CI run ge
 - EKS doesn't allow cluster subnets in `use1-az3`. The VPC module now takes an `excluded_az_ids` input, and dev excludes that AZ by ID (AZ names map to different AZs in different accounts). That leaves 5 usable AZs in us-east-1, so the AZ count is now capped at 5
 - Sized dev for actual load: the node group went from min 9 to min 3 and desired 3, with max 12 kept for an autoscaler later. That cut the running cost by more than half
 - Protected `main` with a ruleset: PR-only merges, a required `terraform-plan` check, and no force pushes or deletions. Removed `paths-ignore` from the plan workflow so docs PRs still get the check. Tested it with a direct push to `main`, which GitHub rejected
+- Added Terraform tests to the VPC module with a mocked provider: subnet layout, stable subnets when adding an AZ, no public IPs, routing, and input validation. The first run caught a real bug: the AZ count validation was still at 6
+- Run the VPC tests in the plan workflow, before the AWS login. They need no credentials, so a failing test stops the job before any role is assumed, and the required check blocks the merge
+- Found the tests ran on AWS provider v6 while dev runs on v5.100.0, because the modules only set a minimum version. Capped both modules at `< 6.0` so tests and environments use the same major version
 
 ## Run it
 
@@ -119,7 +122,7 @@ Destroy when done. The stack is about $0.95/hr: 3 × m5.xlarge (about $0.58), 27
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| Plan | Every PR to `main` (required check) | fmt check, validate, plan, Trivy scan of the plan |
+| Plan | Every PR to `main` (required check) | VPC module tests, then fmt check, validate, plan and a Trivy scan of the plan |
 | Deploy | Merge to `main` (or manual), then approval in the `dev` environment | plan and apply |
 | Destroy | Manual, type `yes`, then approval in the `dev` environment | destroy plan and apply |
 
@@ -158,9 +161,10 @@ The infrastructure is up. Next is making the cluster something you'd actually ru
 - Concurrency guard and fmt check on deploy
 - Scope the apply role's permissions down from admin
 - ~~Branch protection on `main` (PR and passing plan required)~~ done
-- Terraform tests for the modules, run in the plan workflow
+- ~~Terraform tests for the VPC module, run in the plan workflow~~ done. Next: tests for the EKS module
 - A pre-deploy check script (vCPU quota, leftover EKS log group, AZ mapping)
 - Pin the remaining actions to commit SHAs
+- Upgrade the AWS provider to v6: switch `data.aws_region.current.name` to `.region`, test both modules, then lift the `< 6.0` cap
 - Switch Trivy to blocking (`exit-code: 1`) once KMS and flow logs are in, with a `.trivyignore` for the two accepted findings (public endpoint, single /32), and add the same scan to deploy as a last check
 - Turn the pipeline into a golden path: reusable workflows any environment calls in a few lines
 - GitOps (Argo CD or Flux) for app deploys, so CI never holds cluster credentials
