@@ -33,16 +33,22 @@ jobs:
             echo "::add-mask::$ip"
           done
 
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.0
+
+      - name: Test VPC module
+        working-directory: modules/vpc
+        run: |
+          terraform init -backend=false
+          terraform test
+
       - name: configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4.1.0
         with:
           role-to-assume: ${{ vars.AWS_PLAN_ROLE }}
           aws-region: ${{ vars.REGION }}
-
-      - name: Set up Terraform
-        uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: 1.10.0
 
       - name: Initialize Terraform 
         run: terraform init

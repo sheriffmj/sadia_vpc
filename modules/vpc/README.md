@@ -11,6 +11,7 @@ Built to host EKS, but any workload in the private subnets can use it by bringin
 - AZs to skip are an input (`excluded_az_ids`), set by the caller for their region.
 - It doesn't know about EKS or any other workload. It creates security groups only for what it owns (the endpoints). Each workload brings its own security group and plugs into the endpoints through `endpoint_client_security_group_ids`.
 - The endpoint list is an input.
+- Tested on its own, with a mocked provider, so the tests travel with the module (see Testing).
 
 ## Design decisions
 
@@ -26,7 +27,7 @@ Trade-off: address space is reserved for AZs you may never use (cheap on a /16).
 
 **AZs excluded by ID, as an input.**
 Why: EKS doesn't allow cluster subnets in some AZs (`use1-az3` in us-east-1, `usw1-az2` in us-west-1, `cac1-az3` in ca-central-1). AWS shuffles AZ names between accounts but not AZ IDs, so excluding by name could skip the wrong one. The default is an empty list, so the module stays region-neutral and the environment decides what to skip.
-Trade-off: the AZ count validation stops at 5, which matches us-east-1 after the exclusion but is stricter than some regions need. A precondition that compares the count to the AZs actually available would make it region-neutral.
+Trade-off: the AZ count is capped at 5, the most EKS-usable AZs any region has today (us-east-1 has 6, minus `use1-az3`). That's a global ceiling, so it doesn't stop someone asking for 5 in a 3-AZ region. A precondition comparing the count to the AZs actually available would catch that.
 
 **Endpoints instead of NAT.**
 Why: no egress path means no data exfiltration route and a smaller attack surface. The S3 gateway endpoint is free and carries ECR image layers, so pulls don't cost endpoint traffic.
@@ -96,7 +97,7 @@ How it fits:
 Rules:
 
 - **`vpc_cidr` must be a /16.** The offsets assume it. A smaller VPC would make the tiers overlap. Validated in `variables.tf`, so anything else fails at plan.
-- **`availability_zone_count` must be 1 to 5.** The layout has room for 6 (a 7th would push public into the DB range), but us-east-1 only has 5 AZs EKS can use once `use1-az3` is excluded. Validated, so the mistake fails at plan.
+- **`availability_zone_count` must be 1 to 5.** The layout has room for 6 (a 7th would push public into the DB range), but no region currently has more than 5 AZs that EKS supports. Validated, so the mistake fails at plan.
 - **Adding an AZ is safe.** Removing one still deletes that AZ's subnets and everything in them.
 
 ## Security groups
@@ -174,6 +175,33 @@ resource "aws_vpc_security_group_egress_rule" "to_s3" {
 
 Don't pass the EKS cluster SG here. The EKS module adds its own rule, and passing it here too fails with a duplicate rule error.
 
+## Testing
+
+`tests/vpc.tftest.hcl` runs with a mocked AWS provider, so it needs no credentials, costs nothing and creates nothing. Each run gives the module known inputs and checks it builds the network the design describes.
+
+| Test | Checks |
+|---|---|
+| `subnet_layout_matches_design` | 3 AZs on `10.0.0.0/16` give public `10.0.0.0/24`, DB `10.0.6.0/24` and private `10.0.16.0/20` |
+| `adding_an_az_keeps_existing_subnets` | Going from 3 to 4 AZs leaves existing subnets where they were |
+| `public_subnets_assign_no_public_ips` | Public subnets don't auto-assign public IPs |
+| `internet_route_only_on_public_route_table` | Only the public route table has `0.0.0.0/0` |
+| `rejects_more_than_five_azs` | 6 AZs fails validation |
+| `rejects_vpc_cidr_that_is_not_a_16` | `10.0.0.0/20` fails validation |
+
+The expected CIDRs are worked out by hand from the subnet layout, not copied from the module's output, so a broken offset fails the test.
+
+```
+cd modules/vpc
+terraform init -backend=false
+terraform test
+```
+
+The first run caught a real bug: the AZ count validation was still at 6 after the design moved to 5.
+
+The tests also run in the plan workflow on every PR, before the AWS login. A failure fails the required `terraform-plan` check, so the change can't be merged.
+
+Next: a second run with a different CIDR (like `172.16.0.0/16`) to prove nothing is hardcoded, and asserting on outputs rather than internal resource names.
+
 ## Notes
 
 - **No internet from private subnets.** Images have to come from ECR, and third-party APIs aren't reachable.
@@ -181,4 +209,5 @@ Don't pass the EKS cluster SG here. The EKS module adds its own rule, and passin
 - **Some endpoints and instance types aren't available in every AZ.** If something fails with an AZ error, check the AZ first, and add it to `excluded_az_ids` if needed.
 - **Add endpoints as add-ons need them.** `elasticloadbalancing` for the Load Balancer Controller, `autoscaling` for an autoscaler, `sqs` and `pricing` for Karpenter.
 - `map_public_ip_on_launch = false` on public subnets.
+- **AWS provider `>= 5.40, < 6.0`.** v6 renames `data.aws_region.current.name` to `.region` and may change other things. The cap keeps the tests and environments on the same major version until the module is tested on v6.
 - **Adding a database later:** put it in the DB subnets with the DB subnet group, in its own module that creates its security group allowing the EKS cluster SG on the database port.
