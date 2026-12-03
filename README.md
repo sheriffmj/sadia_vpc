@@ -18,10 +18,12 @@ Nothing in the private subnets can reach the internet. There's no NAT gateway an
 
 ```
 sadia/
-├── envs/dev/        # backend, provider, tfvars, module calls
-└── modules/
-    ├── vpc/         # network, endpoints, security groups (+ tests/)
-    └── eks/         # cluster, node groups, IAM, access
+├── .github/workflows/  # plan, deploy, destroy
+├── envs/dev/           # backend, provider, tfvars, module calls
+├── modules/
+│   ├── vpc/            # network, endpoints, security groups (+ tests/)
+│   └── eks/            # cluster, node groups, IAM, access
+└── scripts/            # pipeline guardrails in Python (+ tests/)
 ```
 
 ## Reusable by design
@@ -68,8 +70,9 @@ Why: GitHub only hides a secret when its exact value appears in the log. `ADMIN_
 Why: changes only reach `main` through a PR, the `terraform-plan` check has to pass first, and force pushes and deletions are blocked. The plan runs on every PR, docs included, so the required check always reports and a README-only PR can't get stuck waiting for it.
 Trade-off: the ruleset doesn't require a reviewer's approval, because GitHub won't let me approve my own PRs. The approval gate on the deploy covers that for now.
 
-**Trivy action pinned to a commit SHA, not a tag.**
-Why: in March 2026, attackers moved most of `trivy-action`'s version tags to malicious commits that stole CI secrets. A tag can be moved, but a SHA can't, so the code that runs is the code I checked.
+**Every action pinned to a commit SHA, and a script enforces it.**
+Why: in March 2026, attackers moved most of `trivy-action`'s version tags to malicious commits that stole CI secrets. A tag can be moved, but a SHA can't, so the code that runs is the code I checked. It matters for every action, not just Trivy: `id-token: write` covers the whole job, so any step could request an AWS token. `scripts/check_action_pins.py` runs on every PR and fails if any `uses:` line isn't a full 40-character SHA, so an unpinned action can't be merged.
+Trade-off: pinned actions don't get updates on their own. Each upgrade is a deliberate PR that bumps the SHA (Dependabot can open those).
 
 **Lock file committed. tfvars split into shared and private.**
 Why: the lock file pins the exact provider build, so every machine and CI run gets the same one. `terraform.tfvars` holds the non-sensitive values and is committed, so local and CI read one copy and can't drift. My IP and admin ARN live in a gitignored `secrets.auto.tfvars` locally and in GitHub secrets/variables for CI.
@@ -107,6 +110,7 @@ Why: the lock file pins the exact provider build, so every machine and CI run ge
 - Added Terraform tests to the VPC module with a mocked provider: subnet layout, stable subnets when adding an AZ, no public IPs, routing, and input validation. The first run caught a real bug: the AZ count validation was still at 6
 - Run the VPC tests in the plan workflow, before the AWS login. They need no credentials, so a failing test stops the job before any role is assumed, and the required check blocks the merge
 - Found the tests ran on AWS provider v6 while dev runs on v5.100.0, because the modules only set a minimum version. Capped both modules at `< 6.0` so tests and environments use the same major version
+- Wrote `scripts/check_action_pins.py`, a Python check that fails on any GitHub Action not pinned to a full commit SHA, with 10 pytest unit tests. It fails closed: anything it can't confirm is pinned gets flagged. Its first run found 9 unpinned actions across the three workflows (checkout, configure-aws-credentials and setup-terraform in each). I pushed it before pinning so the PR went red, then pinned them and it went green
 
 ## Run it
 
@@ -122,7 +126,7 @@ Destroy when done. The stack is about $0.95/hr: 3 × m5.xlarge (about $0.58), 27
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| Plan | Every PR to `main` (required check) | VPC module tests, then fmt check, validate, plan and a Trivy scan of the plan |
+| Plan | Every PR to `main` (required check) | Pinning checker tests and check, VPC module tests, then fmt check, validate, plan and a Trivy scan of the plan |
 | Deploy | Merge to `main` (or manual), then approval in the `dev` environment | plan and apply |
 | Destroy | Manual, type `yes`, then approval in the `dev` environment | destroy plan and apply |
 
@@ -162,8 +166,8 @@ The infrastructure is up. Next is making the cluster something you'd actually ru
 - Scope the apply role's permissions down from admin
 - ~~Branch protection on `main` (PR and passing plan required)~~ done
 - ~~Terraform tests for the VPC module, run in the plan workflow~~ done. Next: tests for the EKS module
-- A pre-deploy check script (vCPU quota, leftover EKS log group, AZ mapping)
-- Pin the remaining actions to commit SHAs
+- ~~Pin every action to a commit SHA, enforced by a script on every PR~~ done
+- More guardrail scripts: an OIDC trust policy auditor, a vCPU capacity check, a nightly orphan finder, a post-deploy health check, and an image check once the pull-through cache is in
 - Upgrade the AWS provider to v6: switch `data.aws_region.current.name` to `.region`, test both modules, then lift the `< 6.0` cap
 - Switch Trivy to blocking (`exit-code: 1`) once KMS and flow logs are in, with a `.trivyignore` for the two accepted findings (public endpoint, single /32), and add the same scan to deploy as a last check
 - Turn the pipeline into a golden path: reusable workflows any environment calls in a few lines
