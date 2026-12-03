@@ -26,6 +26,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Test pinning checker
+        working-directory: .
+        run: pipx run pytest scripts/tests -v
+
+      - name: Check actions are pinned to SHAs
+        working-directory: .
+        run: python3 scripts/check_action_pins.py
         
       - name: Mask admin IPs
         run: |
