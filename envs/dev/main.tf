@@ -21,7 +21,7 @@ module "eks" {
     ssm_access = module.ssm_access[0].security_group_id
   } : {}
   api_access_cidrs          = var.access.private_cidrs
-  public_access_cidrs         = var.access.public_cidrs
+  public_access_cidrs       = var.access.public_cidrs
   kubernetes_version        = var.kubernetes_version
   node_groups               = var.node_groups
   retention_in_days         = var.retention_in_days
