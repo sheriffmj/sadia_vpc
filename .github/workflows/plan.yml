@@ -22,7 +22,6 @@ jobs:
     env:
         TF_INPUT: "false"
         TF_VAR_admin_cidrs: ${{ secrets.ADMIN_CIDRS }}
-        TF_VAR_admin_principal_arn: ${{ vars.ADMIN_PRINCIPAL_ARN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -52,11 +51,26 @@ jobs:
           terraform init -backend=false
           terraform test
 
+      - name: Test EKS module
+        working-directory: modules/eks
+        run: |
+          terraform init -backend=false
+          terraform test
+
+      - name: Test SSM access module
+        working-directory: modules/ssm_access
+        run: |
+          terraform init -backend=false
+          terraform test
+
       - name: configure AWS credentials
         uses: aws-actions/configure-aws-credentials@ececac1a45f3b08a01d2dd070d28d111c5fe6722 # v4.1.0
         with:
           role-to-assume: ${{ vars.AWS_PLAN_ROLE }}
           aws-region: ${{ vars.REGION }}
+
+      - name: Mask account ID
+        run: echo "::add-mask::$(aws sts get-caller-identity --query Account --output text)"
 
       - name: Initialize Terraform 
         run: terraform init

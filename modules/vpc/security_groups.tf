@@ -16,13 +16,12 @@ resource "aws_security_group" "endpoints_sg" {
   }
 }
 
-resource "aws_security_group_rule" "endpoints_from_clients" {
-  for_each                 = var.endpoint_client_security_group_ids
-  type                     = "ingress"
-  description              = "Allow inbound HTTPS access to VPC interface endpoints from ${each.key}"
-  from_port                = 443
-  to_port                  = 443
-  protocol                 = "tcp"
-  security_group_id        = aws_security_group.endpoints_sg.id
-  source_security_group_id = each.value
+resource "aws_vpc_security_group_ingress_rule" "endpoints_from_clients" {
+  for_each                     = var.endpoint_client_security_group_ids
+  security_group_id            = aws_security_group.endpoints_sg.id
+  referenced_security_group_id = each.value
+  ip_protocol                  = "tcp"
+  from_port                    = 443
+  to_port                      = 443
+  description                  = "HTTPS to VPC interface endpoints from ${each.key}"
 }

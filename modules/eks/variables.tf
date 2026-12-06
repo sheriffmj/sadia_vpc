@@ -1,18 +1,54 @@
-variable "admin_cidrs" {
-  description = "The list of CIDR blocks allowed to access the EKS cluster endpoint"
+variable "public_access_cidrs" {
+  description = "Public CIDRs allowed to reach the public API endpoint. Empty = no public endpoint (private only)"
   type        = list(string)
   default     = []
-}
 
-variable "admin_principal_arn" {
-  description = "The ARN of the admin principal for the EKS cluster"
-  type        = string
-  default     = null
+  validation {
+    condition     = alltrue([for c in var.public_access_cidrs : can(cidrnetmask(c)) && c != "0.0.0.0/0"])
+    error_message = "public_access_cidrs must be valid IPv4 CIDRs and can't be 0.0.0.0/0."
+  }
 }
 
 variable "project_name" {
   description = "The name of the project"
   type        = string
+}
+
+variable "access_entries" {
+  description = "Who can use the cluster. Key => IAM principal, policy (admin, edit, view) and optional namespaces"
+  type = map(object({
+    principal_arn = string
+    policy        = string
+    namespaces    = optional(list(string), [])
+  }))
+  default = {}
+
+  validation {
+    condition     = alltrue([for e in values(var.access_entries) : contains(["admin", "edit", "view"], e.policy)])
+    error_message = "policy must be admin, edit or view."
+  }
+
+  validation {
+    condition     = alltrue([for e in values(var.access_entries) : !(e.policy == "admin" && length(e.namespaces) > 0)])
+    error_message = "admin is cluster-wide. Use edit or view for namespace access."
+  }
+}
+
+variable "api_access_security_group_ids" {
+  description = "Name => SG allowed to reach the private API on 443 (e.g. SSM host, VPN endpoint)"
+  type        = map(string)
+  default     = {}
+}
+
+variable "api_access_cidrs" {
+  description = "Private CIDRs allowed to reach the private API on 443 (e.g. VPN client range, Transit Gateway)"
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for c in var.api_access_cidrs : can(cidrnetmask(c)) && c != "0.0.0.0/0"])
+    error_message = "api_access_cidrs must be valid IPv4 CIDRs and can't be 0.0.0.0/0."
+  }
 }
 
 variable "kubernetes_version" {
@@ -28,7 +64,11 @@ variable "endpoints_security_group_id" {
 variable "private_subnet_ids" {
   description = "The list of private subnet IDs for the EKS cluster"
   type        = list(string)
-  default     = []
+
+  validation {
+    condition     = length(var.private_subnet_ids) >= 2
+    error_message = "EKS needs at least 2 private subnets in different AZs."
+  }
 }
 
 variable "retention_in_days" {
@@ -63,4 +103,9 @@ variable "node_groups" {
     min_size      = number
     instance_type = string
   }))
+}
+
+variable "vpc_id" {
+  description = "VPC the cluster runs in"
+  type        = string
 }

@@ -33,9 +33,13 @@ variable "admin_cidrs" {
   type        = list(string)
 }
 
-variable "admin_principal_arn" {
-  description = "The ARN of the admin principal"
-  type        = string
+variable "access" {
+  description = "How engineers reach the private EKS API. Every option is off unless set."
+  type = object({
+    ssm_host      = optional(bool, false)
+    private_cidrs = optional(list(string), [])
+    public_cidrs  = optional(list(string), [])
+  })
 }
 
 variable "retention_in_days" {

@@ -26,6 +26,11 @@ output "db_subnet_group_name" {
 output "endpoints_sg_id" {
   value       = aws_security_group.endpoints_sg.id
   description = "The ID of the VPC interface endpoints security group"
+
+  # Consumers use this SG to reach the endpoints, so make them wait until the
+  # endpoints exist. Without this, EKS nodes could boot before they can reach
+  # ECR, STS and EKS and fail to join.
+  depends_on = [aws_vpc_endpoint.interface, aws_vpc_endpoint.s3_gateway]
 }
 
 output "s3_prefix_list_id" {

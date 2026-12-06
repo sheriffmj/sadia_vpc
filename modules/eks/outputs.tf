@@ -17,3 +17,7 @@ output "log_group_name" {
   value = aws_cloudwatch_log_group.eks_cluster_logs.name
 }
 
+output "api_access_security_group_id" {
+  value       = aws_security_group.api_access.id
+  description = "The SG on the control plane ENIs that controls private API access"
+}

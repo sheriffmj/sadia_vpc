@@ -4,7 +4,12 @@ availability_zone_count = 3 #aware of cost associeated with the endpoints. runni
 vpc_cidr                = "10.0.0.0/16"
 environment             = "dev"
 owner                   = "Palmer"
-kubernetes_version      = "1.37"
+access = {
+  ssm_host      = true
+  private_cidrs = []
+  public_cidrs  = []
+}
+kubernetes_version = "1.37"
 node_groups = {
   main = {
     desired_size  = 3
