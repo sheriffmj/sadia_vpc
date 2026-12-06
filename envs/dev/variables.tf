@@ -28,11 +28,6 @@ variable "vpc_cidr" {
   type        = string
 }
 
-variable "admin_cidrs" {
-  description = "The list of CIDR blocks allowed to access the admin interface"
-  type        = list(string)
-}
-
 variable "access" {
   description = "How engineers reach the private EKS API. Every option is off unless set."
   type = object({

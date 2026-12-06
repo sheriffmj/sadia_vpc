@@ -21,7 +21,7 @@ module "eks" {
     ssm_access = module.ssm_access[0].security_group_id
   } : {}
   api_access_cidrs          = var.access.private_cidrs
-  public_access_cidrs       = concat(var.access.public_cidrs, var.admin_cidrs)
+  public_access_cidrs         = var.access.public_cidrs
   kubernetes_version        = var.kubernetes_version
   node_groups               = var.node_groups
   retention_in_days         = var.retention_in_days
@@ -66,7 +66,7 @@ check "engineer_access" {
     condition = (
       var.access.ssm_host ||
       length(var.access.private_cidrs) > 0 ||
-      length(concat(var.access.public_cidrs, var.admin_cidrs)) > 0
+      length(var.access.public_cidrs) > 0
     )
     error_message = "No engineer access is on. kubectl can't reach the private API. Set access.ssm_host, access.private_cidrs or access.public_cidrs."
   }
