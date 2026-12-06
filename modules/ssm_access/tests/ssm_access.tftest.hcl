@@ -6,12 +6,6 @@ mock_provider "aws" {
     }
   }
 
-  mock_data "aws_subnet" {
-    defaults = {
-      vpc_id = "vpc-12345678"
-    }
-  }
-
   mock_data "aws_ami" {
     defaults = {
       id = "ami-12345678"
@@ -21,6 +15,7 @@ mock_provider "aws" {
 
 variables {
   project_name                = "test"
+  vpc_id                      = "vpc-12345678"
   subnet_id                   = "subnet-a"
   endpoints_security_group_id = "sg-11111111"
   s3_prefix_list_id           = "pl-12345678"
