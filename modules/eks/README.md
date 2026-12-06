@@ -6,17 +6,35 @@ It goes into private subnets that reach AWS through interface endpoints, like th
 
 ## Reusable
 
-- It takes subnet IDs and an endpoints SG ID, not a VPC module, so any zero-egress VPC with private subnets and endpoints works.
+- It takes a VPC ID, subnet IDs and an endpoints SG ID, not a VPC module, so any zero-egress VPC with private subnets and endpoints works.
 - Node groups are a map. One entry is one node group, so going from one group to several is a tfvars change, not a module edit.
 - Sizing, Kubernetes version, AMI and logging are all inputs.
 - The region comes from the caller's provider, so there's no region input to get wrong.
 - Required inputs are the things a caller has to decide. Everything else has a sensible default.
-- Admin access and the public endpoint are optional, switched by inputs.
+- **Secure by default.** With only the required inputs, the API is private, nothing outside the cluster can reach it, and nobody has access.
+- **It doesn't care how people get in.** Who can use the cluster is a map of IAM roles (`access_entries`), and how they reach the private API is a list of SGs or CIDRs. SSO roles, a VPN, an SSM host or a zero-trust tool all plug in the same way.
 - Bootstrap admin is off, so the result is the same whether a person or a CI role runs `apply`.
+- Tested on its own with a mocked provider (see Testing).
 
 It's built for **zero-egress environments** on purpose. It assumes the VPC has no internet route and reaches AWS only through VPC endpoints, and it always wires the cluster into those endpoints. It isn't meant for NAT-based VPCs.
 
 ## Design decisions
+
+**Private API by default. Public only when `public_access_cidrs` is set.**
+Why: nodes always talk to the control plane privately, and engineers should too. The public endpoint is opt-in, limited to listed CIDRs, and `0.0.0.0/0` is rejected at plan, even though EKS itself allows it.
+Trade-off: with the public endpoint off, someone has to provide a private path in (`api_access_security_group_ids` or `api_access_cidrs`).
+
+**Access entries as a map of roles and policies.**
+Why: a company has several kinds of users (platform admins, read-only, a team limited to its own namespace). Each entry is an IAM principal, a policy (`admin`, `edit`, `view`) and optional namespaces, so adding a person or team is a tfvars change. The module doesn't care whether the role comes from SSO, a pipeline or an IAM user.
+Trade-off: `admin` is cluster-wide only. Namespace access uses `edit` or `view` (validated at plan).
+
+**A module-owned SG on the control plane ENIs controls private API access.**
+Why: the cluster SG is created by EKS and is also on every node, so a rule there would open 443 to the nodes too. The `api_access` SG is created by this module and attached through `vpc_config`, so it only sits on the control plane ENIs. It starts with no rules, and callers add SGs or CIDRs through inputs.
+Trade-off: changing `security_group_ids` on an existing cluster may replace it. It was added while the stack was down.
+
+**Bootstrap creator admin off, access granted explicitly.**
+Why: with bootstrap on, whoever runs the first `apply` silently becomes admin, which differs between a laptop and CI. If the declared admin is the same identity, the two entries collide (`ResourceInUseException`). Declaring access explicitly is predictable and auditable.
+Trade-off: an empty `access_entries` means nobody can use kubectl. Only leave it empty if access entries are managed somewhere else.
 
 **Node groups as a map.**
 Why: real clusters usually need more than one group (a small system group, an app group, later Spot or ARM). With `for_each` over a map, the number of groups comes from tfvars, and the module code stays the same for everyone.
@@ -25,18 +43,14 @@ Trade-off: callers have to pick a key for each group. The key is part of the gro
 **Region in the IAM role names.**
 Why: IAM is global to the account. Without the region in the name, deploying the same `project_name` in a second region fails with `EntityAlreadyExists`. The region is read from the provider with `data "aws_region"`, so it always matches where the cluster actually is.
 
-**Private API endpoint always on. Public only when `admin_cidrs` is set.**
-Why: nodes always talk to the control plane privately. The public endpoint is opt-in and limited to specific IPs, so the default is private only.
-
-**Bootstrap creator admin off, admin granted explicitly.**
-Why: with bootstrap on, whoever runs the first `apply` silently becomes admin, which differs between a laptop and CI. If the declared admin is the same identity, the two entries collide (`ResourceInUseException`). Declaring access explicitly is predictable and auditable.
-Trade-off: no declared admin means no access, so `admin_principal_arn` is required in the env.
+**`vpc_id` is an input, not looked up from a subnet.**
+Why: a data source inside a module is delayed whenever the caller has a pending change it depends on, and the `api_access` SG's VPC would then show as unknown, which forces a replacement in the plan. Passing the ID in keeps plans stable.
 
 **Zero egress only. The endpoints rule is required (no `count`).**
 Why: the module exists for clusters with no internet route, where nodes can only reach ECR, STS and EKS through VPC endpoints. In that setup a cluster without the rule can't join nodes, so it's never optional.
 
 **Every node group depends on the endpoints rule.**
-Why: without it, nodes can boot before they can reach ECR, STS and EKS, and fail to join. With no internet route there's no fallback.
+Why: without it, nodes can boot before they can reach ECR, STS and EKS, and fail to join. With no internet route there's no fallback. The rule uses the VPC module's `endpoints_sg_id`, which itself waits for the endpoints, so callers don't need a module-level `depends_on`.
 
 **The log group is created before the cluster.**
 Why: otherwise EKS creates its own log group with no retention, so logs pile up forever and Terraform doesn't manage it.
@@ -56,12 +70,13 @@ Why: in a cluster with no egress, SSM Session Manager is the only way into a nod
 | Area | What gets created |
 |---|---|
 | Cluster | `aws_eks_cluster` named `<project_name>-eks-cluster` |
-| API endpoint | Private always on. Public only when `admin_cidrs` isn't empty, limited to those CIDRs |
+| API endpoint | Private always on. Public only when `public_access_cidrs` isn't empty, limited to those CIDRs |
+| API access | `<project_name>-eks-api-access-sg` on the control plane ENIs, with 443 from each SG in `api_access_security_group_ids` and each CIDR in `api_access_cidrs` |
 | Nodes | One managed node group per `node_groups` entry, named `<project_name>-eks-node-group-<key>`, across the private subnets |
 | Endpoints access | 443 ingress on the endpoints SG from the cluster SG |
 | Cluster IAM | `<project_name>-<region>-eks-cluster-role` with `AmazonEKSClusterPolicy` |
 | Node IAM | `<project_name>-<region>-eks-nodegroup-role` with `AmazonEKSWorkerNodePolicy`, `AmazonEKS_CNI_Policy`, `AmazonEC2ContainerRegistryReadOnly`, `AmazonSSMManagedInstanceCore` (shared by all node groups) |
-| Access | Access entry + `AmazonEKSClusterAdminPolicy` (cluster scope) when `admin_principal_arn` is set |
+| Access | One access entry and policy association per `access_entries` entry |
 | Logs | CloudWatch log group, created before the cluster so retention applies |
 
 ## Usage
@@ -71,6 +86,7 @@ module "eks" {
   source = "../../modules/eks"
 
   project_name                = var.project_name
+  vpc_id                      = module.vpc.vpc_id
   private_subnet_ids          = module.vpc.private_subnet_ids
   endpoints_security_group_id = module.vpc.endpoints_sg_id
   kubernetes_version          = "<supported version>"
@@ -84,27 +100,52 @@ module "eks" {
     }
   }
 
-  admin_principal_arn = "arn:aws:iam::<account-id>:user/<your-user>"
-  admin_cidrs         = ["203.0.113.5/32"]
+  access_entries = {
+    platform_admin = {
+      principal_arn = "arn:aws:iam::<account-id>:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_PlatformAdmin_<suffix>"
+      policy        = "admin"
+    }
+    team_a = {
+      principal_arn = "arn:aws:iam::<account-id>:role/team-a"
+      policy        = "edit"
+      namespaces    = ["team-a"]
+    }
+  }
 
-  depends_on = [module.vpc]
+  # How people reach the private API. Pick what fits; all default to empty.
+  api_access_security_group_ids = { ssm_access = module.ssm_access.security_group_id }
+  api_access_cidrs              = []   # e.g. a VPN client range
+  public_access_cidrs           = []   # e.g. ["203.0.113.5/32"] for a solo setup
 }
 ```
 
-`depends_on` makes sure the endpoints exist before nodes try to join. To add a second group, add another entry to `node_groups` (for example `system = { ... }`).
+To add a second node group, add another entry to `node_groups` (for example `system = { ... }`).
+
+### Three ways to connect
+
+| Setup | `public_access_cidrs` | `api_access_cidrs` | `api_access_security_group_ids` |
+|---|---|---|---|
+| Solo developer | your `/32` | `[]` | `{}` |
+| Company VPN or Transit Gateway | `[]` | VPN client or TGW range | `{}` (or the VPN endpoint's SG) |
+| Fully private, no VPN | `[]` | `[]` | the SSM host's SG (`modules/ssm_access`) |
+
+Identity is the same in all three: `access_entries` maps the roles people sign in with, usually SSO roles.
 
 ## Inputs
 
 | Name | Type | Default | Description |
 |---|---|---|---|
 | `project_name` | string | required | Prefix for every resource name |
-| `private_subnet_ids` | list(string) | `[]` (always pass it) | Subnets for the control plane ENIs and nodes |
+| `vpc_id` | string | required | VPC the cluster runs in |
+| `private_subnet_ids` | list(string) | required | Subnets for the control plane ENIs and nodes. At least 2, in different AZs |
 | `endpoints_security_group_id` | string | required | Endpoints SG the cluster needs to reach |
 | `kubernetes_version` | string | required | Must be a version EKS currently offers |
 | `node_groups` | map(object) | required | Group key => `instance_type`, `desired_size`, `min_size`, `max_size` |
+| `access_entries` | map(object) | `{}` | Key => `principal_arn`, `policy` (`admin`, `edit`, `view`), optional `namespaces` |
+| `api_access_security_group_ids` | map(string) | `{}` | Name => SG allowed to the private API on 443 |
+| `api_access_cidrs` | list(string) | `[]` | Private CIDRs allowed to the private API on 443. `0.0.0.0/0` rejected |
+| `public_access_cidrs` | list(string) | `[]` | CIDRs allowed to the public API. Empty = no public endpoint. `0.0.0.0/0` rejected |
 | `nodes_ami_type` | string | `AL2023_x86_64_STANDARD` | AMI type for all node groups |
-| `admin_principal_arn` | string | `null` | IAM user/role to make cluster admin. `null` = no access entry |
-| `admin_cidrs` | list(string) | `[]` | CIDRs allowed to the public API. Empty = private only |
 | `auth_mode` | string | `API_AND_CONFIG_MAP` | Cluster authentication mode |
 | `retention_in_days` | number | `90` | Log retention (must be a value CloudWatch accepts) |
 | `enabled_cluster_log_types` | list(string) | all five | `api`, `audit`, `authenticator`, `controllerManager`, `scheduler` |
@@ -115,16 +156,17 @@ module "eks" {
 |---|---|
 | `eks_cluster_name` | Cluster name, for `update-kubeconfig` |
 | `eks_cluster_arn` | Cluster ARN |
-| `eks_cluster_endpoint` | API server endpoint |
+| `eks_cluster_endpoint` | API server endpoint (private when the public endpoint is off) |
 | `eks_cluster_security_group_id` | Cluster SG created by EKS |
+| `api_access_security_group_id` | SG on the control plane ENIs that controls private API access |
 | `log_group_name` | CloudWatch log group name |
 
 ## Access
 
-- Bootstrap admin is off. Access is only what you declare.
-- **Bootstrap off + `admin_principal_arn = null` means nobody can reach the Kubernetes API.** Only skip the ARN if access entries are managed somewhere else.
-- Use the plain IAM ARN (`arn:aws:iam::...:user/...` or `...:role/...`), not `assumed-role/...`.
-- A CI role that only runs Terraform doesn't need an access entry, since everything here is AWS API.
+- Bootstrap admin is off. Access is only what you declare in `access_entries`.
+- Role ARNs can include a path, so SSO roles (`role/aws-reserved/sso.amazonaws.com/...`) work as-is. Use the role ARN, not `assumed-role/...`.
+- `view` maps to the Kubernetes `view` role: namespaced resources only, so it can list pods but not nodes. `AmazonEKSAdminViewPolicy` would show everything, including Secrets, so it isn't offered by default.
+- A CI role that only runs Terraform doesn't need an access entry, since everything here is the EKS API, not the Kubernetes API.
 
 ## Scaling
 
@@ -138,17 +180,42 @@ module "eks" {
 - `kubectl debug node/<name>` works through the Kubernetes API (the debug image has to be in ECR).
 - SSM Session Manager works with zero egress through the SSM endpoints. It's the only way in when a node never joins, which is why the SSM policy stays on the node role.
 
+## Testing
+
+`tests/eks.tftest.hcl` runs with a mocked AWS provider, so it needs no credentials, costs nothing and creates nothing.
+
+| Test | Checks |
+|---|---|
+| `private_by_default` | No public endpoint, and no ingress to the private API, unless the caller adds it |
+| `no_access_entries_by_default` | Nobody gets access unless declared |
+| `admin_gets_cluster_scope` | `admin` maps to `AmazonEKSClusterAdminPolicy`, cluster-scoped |
+| `namespaces_give_namespace_scope` | Namespaces turn the scope to `namespace` |
+| `api_access_from_security_group` | An SG passed in gets 443 to the API |
+| `public_cidr_turns_on_public_endpoint` | A public CIDR turns the public endpoint on |
+| `rejects_unknown_policy` | A policy other than `admin`, `edit` or `view` fails |
+| `rejects_namespaced_admin` | `admin` with namespaces fails |
+| `rejects_open_api_cidr` | `0.0.0.0/0` in `api_access_cidrs` fails |
+| `rejects_open_public_cidr` | `0.0.0.0/0` in `public_access_cidrs` fails |
+| `rejects_single_subnet` | Fewer than 2 subnets fails |
+
+```
+cd modules/eks
+terraform init -backend=false
+terraform test
+```
+
+The tests run in the plan workflow on every PR, before the AWS login.
+
 ## Current limits
 
 Things a caller can't change without editing the module yet:
 
-- **One admin, cluster admin only.** No multiple admins or namespace-scoped users yet. Planned: an `access_entries` map.
 - **Node groups share one AMI type, one node role and the same subnets.** Per-group AMI, subnets and labels can be added to the `node_groups` object later.
 - **The same `project_name` in the same region and account collides.** Give each environment its own `project_name`.
 - **No CA data or OIDC issuer outputs.** These are needed for the `helm`/`kubernetes` providers and for IRSA.
 - **No managed add-ons.** VPC CNI, CoreDNS and kube-proxy run at whatever versions EKS installs.
 - **No KMS encryption or launch template options.**
-- **No input validation** (sizes, retention values, empty subnet list).
+- **Sizes and retention values aren't validated yet.**
 
 ## Notes
 
@@ -156,5 +223,4 @@ Things a caller can't change without editing the module yet:
 - **The cluster SG allows all outbound**, so no egress rules are needed here.
 - **EKS can recreate the log group during destroy.** It writes a last batch of logs while shutting down, after Terraform has deleted the group. The next apply then fails with "log group already exists". The destroy workflow deletes it as a final step.
 - **AWS provider `>= 5.40, < 6.0`.** The floor is for access entries. The cap is there because v6 renames `data.aws_region.current.name` (used in the IAM role names) to `.region`, and the module hasn't been tested on v6 yet.
-- **No tests yet.** The VPC module has them. This module is next.
-- **Trivy:** AWS-0039 flags that Kubernetes secrets aren't encrypted with a KMS key yet, which is planned. AWS-0040 and AWS-0041 (public endpoint, public CIDR) are accepted on purpose, since public access is limited to my /32. The log group isn't KMS-encrypted yet either.
+- **Trivy:** AWS-0039 flags that Kubernetes secrets aren't encrypted with a KMS key yet, which is planned. With the public endpoint off, AWS-0040 and AWS-0041 no longer fire. The log group isn't KMS-encrypted yet either.

@@ -54,6 +54,12 @@ Why: a module silently changing someone else's SG is surprising and hard to debu
 **The endpoint list is an input.**
 Why: add-ons need different endpoints (load balancer controller, autoscaler, Karpenter). Callers add them without editing the module.
 
+**`endpoints_sg_id` waits for the endpoints.**
+Why: anything that uses the endpoints SG needs the endpoints to exist (EKS nodes can't join without them). The output has a `depends_on` on the endpoints, so every consumer waits automatically, and callers don't need a module-level `depends_on`. That matters because a module-level `depends_on` delays every data source in the consuming module, which can make IAM role names unknown at plan and show them as replaced.
+
+**Endpoint client rules use `aws_vpc_security_group_ingress_rule`.**
+Why: the EKS module adds its own rule to the same SG with this resource type. The AWS provider warns against mixing it with the older `aws_security_group_rule` on one SG.
+
 ## Resources
 
 | Area | What gets created |
@@ -104,7 +110,7 @@ Rules:
 
 | SG | Ingress | Egress |
 |---|---|---|
-| `endpoints_sg` | 443 from each SG in `endpoint_client_security_group_ids`, plus whatever consumers add themselves (the EKS module adds 443 from the cluster SG) | none (replies to allowed requests are stateful) |
+| `endpoints_sg` | 443 from each SG in `endpoint_client_security_group_ids` (in dev: the SSM access host), plus whatever consumers add themselves (the EKS module adds 443 from the cluster SG) | none (replies to allowed requests are stateful) |
 | Default SG | none | none |
 
 ## Usage
@@ -140,7 +146,7 @@ module "vpc" {
 | `private_subnet_ids` | Private subnet IDs |
 | `db_private_subnet_ids` | DB subnet IDs |
 | `db_subnet_group_name` | DB subnet group name |
-| `endpoints_sg_id` | Endpoints security group ID |
+| `endpoints_sg_id` | Endpoints security group ID. Waits for the endpoints, so consumers don't start before them |
 | `s3_prefix_list_id` | S3 gateway prefix list ID, for client egress rules |
 
 ## Bring your own security group
@@ -151,7 +157,7 @@ endpoint_client_security_group_ids = {
 }
 ```
 
-It's a map with static keys so it works with SGs created in the same apply.
+It's a map with static keys so it works with SGs created in the same apply. `modules/ssm_access` is a working example: dev passes its SG here, and the module writes the matching egress rules on its own SG.
 
 This only opens the endpoints side. Terraform-created SGs have no egress, so your SG also needs 443 egress to `endpoints_sg_id` and to `s3_prefix_list_id`:
 

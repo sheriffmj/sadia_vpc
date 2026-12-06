@@ -45,6 +45,7 @@ The tests cover the SHA rule (tags, short SHAs and empty refs fail), parsing `us
 
 ## Planned
 
+- Connect script (`kube-connect.sh`): one command to reach the private cluster. SSO login only if the session expired, cluster endpoint and SSM host looked up from AWS, kubeconfig for both roles pointed at the tunnel, and the tunnel closed on Ctrl+C
 - OIDC trust policy auditor: flags wildcards or missing subject conditions on roles that trust GitHub
 - Capacity check: worst-case vCPU use against the quota, warning past 75%
 - Orphan finder: nightly, report-only sweep for unattached volumes, ENIs, old snapshots and stale log groups
