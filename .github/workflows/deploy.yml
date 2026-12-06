@@ -24,18 +24,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Mask admin IPs
-        run: |
-          for ip in $(echo "$TF_VAR_admin_cidrs" | grep -oE '[0-9]+(\.[0-9]+){3}'); do
-            echo "::add-mask::$ip"
-          done
-        env:
-          TF_VAR_admin_cidrs: ${{ secrets.ADMIN_CIDRS }}
-
       - name: Configure AWS credentials using OIDC
         uses: aws-actions/configure-aws-credentials@ececac1a45f3b08a01d2dd070d28d111c5fe6722 # v4.1.0
         with:
-          role-to-assume: ${{ vars.AWS_IAM_ROLE }}
+          role-to-assume: ${{ secrets.AWS_IAM_ROLE }}
           aws-region: ${{ vars.REGION }}
 
       - name: Mask account ID
@@ -54,8 +46,6 @@ jobs:
 
       - name: Plan Terraform deployment
         run: terraform plan -input=false -out=tfplan
-        env:
-          TF_VAR_admin_cidrs: ${{ secrets.ADMIN_CIDRS }}
 
       - name: Apply Terraform deployment
         run: terraform apply -input=false -auto-approve tfplan
