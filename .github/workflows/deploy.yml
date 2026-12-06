@@ -53,7 +53,6 @@ jobs:
         run: terraform plan -input=false -out=tfplan
         env:
           TF_VAR_admin_cidrs: ${{ secrets.ADMIN_CIDRS }}
-          TF_VAR_admin_principal_arn: ${{ vars.ADMIN_PRINCIPAL_ARN }}
 
       - name: Apply Terraform deployment
         run: terraform apply -input=false -auto-approve tfplan

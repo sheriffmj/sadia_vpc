@@ -63,23 +63,21 @@ resource "aws_iam_role_policy_attachment" "eks_nodegroup_ssm_attach" {
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 }
 
-resource "aws_eks_access_entry" "admin_user" {
-  count         = var.admin_principal_arn == null ? 0 : 1
+resource "aws_eks_access_entry" "cluster_access" {
+  for_each      = var.access_entries
   cluster_name  = aws_eks_cluster.eks_cluster.name
-  principal_arn = var.admin_principal_arn
+  principal_arn = each.value.principal_arn
   type          = "STANDARD"
 }
 
-resource "aws_eks_access_policy_association" "admin_user_policy" {
-  count         = var.admin_principal_arn == null ? 0 : 1
+resource "aws_eks_access_policy_association" "cluster_access" {
+  for_each      = var.access_entries
   cluster_name  = aws_eks_cluster.eks_cluster.name
-  policy_arn    = "arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"
-  principal_arn = var.admin_principal_arn
+  principal_arn = aws_eks_access_entry.cluster_access[each.key].principal_arn
+  policy_arn    = local.access_policies[each.value.policy]
 
   access_scope {
-    type = "cluster"
+    type       = length(each.value.namespaces) > 0 ? "namespace" : "cluster"
+    namespaces = length(each.value.namespaces) > 0 ? each.value.namespaces : null
   }
-
-  depends_on = [aws_eks_access_entry.admin_user]
 }
-

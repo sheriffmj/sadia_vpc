@@ -22,7 +22,6 @@ jobs:
     env:
         TF_INPUT: "false"
         TF_VAR_admin_cidrs: ${{ secrets.ADMIN_CIDRS }}
-        TF_VAR_admin_principal_arn: ${{ vars.ADMIN_PRINCIPAL_ARN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -48,6 +47,18 @@ jobs:
 
       - name: Test VPC module
         working-directory: modules/vpc
+        run: |
+          terraform init -backend=false
+          terraform test
+
+      - name: Test EKS module
+        working-directory: modules/eks
+        run: |
+          terraform init -backend=false
+          terraform test
+
+      - name: Test SSM access module
+        working-directory: modules/ssm_access
         run: |
           terraform init -backend=false
           terraform test

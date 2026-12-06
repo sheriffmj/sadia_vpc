@@ -19,9 +19,10 @@ resource "aws_eks_cluster" "eks_cluster" {
 
   vpc_config {
     subnet_ids              = var.private_subnet_ids
+    security_group_ids      = [aws_security_group.api_access.id]
     endpoint_private_access = true
-    endpoint_public_access  = length(var.admin_cidrs) > 0
-    public_access_cidrs     = length(var.admin_cidrs) > 0 ? var.admin_cidrs : null
+    endpoint_public_access  = length(var.public_access_cidrs) > 0
+    public_access_cidrs     = length(var.public_access_cidrs) > 0 ? var.public_access_cidrs : null
   }
   enabled_cluster_log_types = var.enabled_cluster_log_types
 
