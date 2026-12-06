@@ -3,7 +3,7 @@
 resource "aws_security_group" "ssm_access" {
   name        = "${var.project_name}-ssm-access-sg"
   description = "SSM access host. No ingress."
-  vpc_id      = data.aws_subnet.selected.vpc_id
+  vpc_id      = var.vpc_id
 
   tags = {
     Name = "${var.project_name}-ssm-access-sg"
