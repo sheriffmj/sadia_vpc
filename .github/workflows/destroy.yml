@@ -18,6 +18,9 @@ jobs:
     if: github.event.inputs.confirm == 'yes'
     runs-on: ubuntu-latest
     environment: dev
+    concurrency:
+      group: deploy-dev
+      cancel-in-progress: false
     defaults:
       run:
         working-directory: envs/dev
