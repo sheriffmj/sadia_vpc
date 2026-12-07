@@ -6,84 +6,31 @@ on:
       - main
 
 permissions:
-    id-token: write
-    contents: read
+  id-token: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  terraform-plan:
+  pin-check:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: envs/dev
-    env:
-        TF_INPUT: "false"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Test pinning checker
-        working-directory: .
         run: pipx run pytest scripts/tests -v
 
       - name: Check actions are pinned to SHAs
-        working-directory: .
         run: python3 scripts/check_action_pins.py
-        
-      - name: Set up Terraform
-        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
-        with:
-          terraform_version: 1.10.0
 
-      - name: Test VPC module
-        working-directory: modules/vpc
-        run: |
-          terraform init -backend=false
-          terraform test
-
-      - name: Test EKS module
-        working-directory: modules/eks
-        run: |
-          terraform init -backend=false
-          terraform test
-
-      - name: Test SSM access module
-        working-directory: modules/ssm_access
-        run: |
-          terraform init -backend=false
-          terraform test
-
-      - name: configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@ececac1a45f3b08a01d2dd070d28d111c5fe6722 # v4.1.0
-        with:
-          role-to-assume: ${{ secrets.AWS_PLAN_ROLE }}
-          aws-region: ${{ vars.REGION }}
-
-      - name: Mask account ID
-        run: echo "::add-mask::$(aws sts get-caller-identity --query Account --output text)"
-
-      - name: Initialize Terraform 
-        run: terraform init
-
-      - name: check formatting
-        run: terraform fmt -check -recursive ../../
-
-      - name: Validate Terraform Configuration
-        run: terraform validate
-
-      - name: Terraform Plan
-        run: |
-          terraform plan -lock-timeout=5m -no-color -out=tfplan
-          terraform show -json tfplan > tfplan.json
-
-      - name: Trivy security scan
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: config
-          scan-ref: envs/dev/tfplan.json
-          severity: HIGH,CRITICAL
-          exit-code: "0"
-          hide-progress: true
+  terraform-plan:
+    uses: ./.github/workflows/terraform-ci.yml
+    with:
+      working_directory: envs/dev
+      aws_region: ${{ vars.REGION }}
+      test_directories: modules/vpc modules/eks modules/ssm_access
+    secrets:
+      aws_role_arn: ${{ secrets.AWS_PLAN_ROLE }}

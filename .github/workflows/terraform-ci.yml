@@ -1,0 +1,96 @@
+name: Terraform CI (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      working_directory:
+        description: "Folder of the root module to plan, e.g. envs/dev"
+        type: string
+        required: true
+      aws_region:
+        description: "AWS region for the provider and the AWS CLI"
+        type: string
+        required: true
+      terraform_version:
+        description: "Terraform version to install"
+        type: string
+        default: "1.10.0"
+      test_directories:
+        description: "Space-separated module folders to run terraform test in. Empty = no tests"
+        type: string
+        default: ""
+      trivy_severity:
+        description: "Trivy severities to report"
+        type: string
+        default: "HIGH,CRITICAL"
+      trivy_exit_code:
+        description: "0 = report only, 1 = fail the job on findings"
+        type: string
+        default: "0"
+    secrets:
+      aws_role_arn:
+        description: "IAM role to assume through OIDC"
+        required: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      TF_INPUT: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+
+      - name: Test modules
+        if: inputs.test_directories != ''
+        env:
+          TEST_DIRS: ${{ inputs.test_directories }}
+        run: |
+          for dir in $TEST_DIRS; do
+            echo "::group::terraform test in $dir"
+            (cd "$dir" && terraform init -backend=false && terraform test)
+            echo "::endgroup::"
+          done
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@ececac1a45f3b08a01d2dd070d28d111c5fe6722 # v4.1.0
+        with:
+          role-to-assume: ${{ secrets.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Mask account ID
+        run: echo "::add-mask::$(aws sts get-caller-identity --query Account --output text)"
+
+      - name: Initialize Terraform
+        working-directory: ${{ inputs.working_directory }}
+        run: terraform init
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive .
+
+      - name: Validate
+        working-directory: ${{ inputs.working_directory }}
+        run: terraform validate
+
+      - name: Plan
+        working-directory: ${{ inputs.working_directory }}
+        run: |
+          terraform plan -lock-timeout=5m -no-color -out=tfplan
+          terraform show -json tfplan > tfplan.json
+
+      - name: Trivy security scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: config
+          scan-ref: ${{ inputs.working_directory }}/tfplan.json
+          severity: ${{ inputs.trivy_severity }}
+          exit-code: ${{ inputs.trivy_exit_code }}
+          hide-progress: true
