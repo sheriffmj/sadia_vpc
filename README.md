@@ -11,7 +11,7 @@ Nothing in the private subnets can reach the internet. There's no NAT gateway an
 - **Access:** engineers sign in with SSO (IAM Identity Center, MFA, no access keys) and reach the API through an SSM tunnel. No public endpoint, no IP allowlist, no SSH
 - **Code:** three reusable modules (`vpc`, `eks`, `ssm_access`), each with its own tests. Environments only hold values
 - **CI/CD:** GitHub Actions with OIDC and no stored keys. Every PR runs the module tests, a plan and a Trivy scan, deploys wait for my approval, and `main` only changes through a PR with a passing plan
-- **Status:** the infrastructure, access model and pipeline are done. Next is a reusable CI template, getting images in through ECR, and then a sample app with monitoring
+- **Status:** the infrastructure, access model and pipeline are done, and the plan is a reusable, versioned workflow (`ci-v1.0.0`). Next is the reusable apply workflow, getting images in through ECR, and then a sample app with monitoring
 
 ![Architecture](docs/architecture.svg)
 
@@ -132,6 +132,10 @@ Why: the lock file pins the exact provider build, so every machine and CI run ge
 - Found the account ID in CI logs: the SSO role ARNs in the plan, and `role-to-assume` in the credentials step. Moved the role ARNs to secrets, added a step that masks the account ID, and deleted the old logs
 - Cleaned up GitHub: deleted leftover long-lived AWS access key secrets from before OIDC, the `ADMIN_PRINCIPAL_ARN` variable and the old role variables
 - CloudTrail showed a local plan had quietly used my old IAM user's access key from a terminal without `AWS_PROFILE`. Made SSO the default in every terminal, and the key is on track to be deactivated
+- Turned the plan into a reusable workflow (`terraform-ci.yml`, `workflow_call`): inputs for the folder, region, Terraform version, test folders and Trivy settings, one explicitly passed secret, and inputs passed into scripts through `env` to avoid script injection. `plan.yml` is now two short jobs, the pinning checker and a call to the template. Updated the ruleset's required checks to the new names
+- Released it as `ci-v1.0.0` (an annotated tag, plus a GitHub Release with the pinned `uses:` line). Protected `ci-v*` tags with a tag ruleset. The first delete test went through because the pattern was `ci.*`. Fixed it, and the second test was rejected
+- Added a concurrency guard to deploy and destroy (`deploy-dev`, no cancelling), so an apply and a destroy can never overlap, and a second deploy waits instead of cutting the first one off
+- Set this repo's Git email to GitHub's noreply address after the tag showed my personal email, and turned on GitHub's block for pushes that expose it
 
 ## Run it
 
@@ -150,11 +154,56 @@ Destroy when done. The stack is about $0.96/hr: 3 × m5.xlarge (about $0.58), 27
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| Plan | Every PR to `main` (required check) | Pinning checker tests and check, VPC, EKS and SSM access module tests, then fmt check, validate, plan and a Trivy scan of the plan |
+| Plan | Every PR to `main` (required checks: `pin-check`, `terraform-plan / plan`) | Pinning checker and its tests, then the reusable CI workflow: VPC, EKS and SSM access module tests, fmt check, validate, plan and a Trivy scan |
 | Deploy | Merge to `main` (or manual), then approval in the `dev` environment | plan and apply |
 | Destroy | Manual, type `yes`, then approval in the `dev` environment | destroy plan and apply |
 
 All three use OIDC, so there are no AWS keys in GitHub. Plan assumes a read-only role (`AWS_PLAN_ROLE`) that only PR runs can use. Deploy and destroy assume the apply role (`AWS_IAM_ROLE`), which only jobs in the approved `dev` environment can use. Both role ARNs are secrets, and the account ID is masked in the logs. The only repo variable is `REGION`.
+
+## Reusable CI (golden path)
+
+`.github/workflows/terraform-ci.yml` is a reusable workflow (`on: workflow_call`). Any repo or environment can run the same checks by calling it, instead of copying the steps. Released as `ci-v1.0.0`.
+
+It runs, in order: module tests, OIDC login, account ID mask, `fmt -check`, `validate`, `plan` and a Trivy scan of the plan. A caller can't skip any of them.
+
+**Scope:** this release covers the **plan** only. `deploy.yml` and `destroy.yml` still have their own steps. A reusable apply workflow is next (`ci-v1.1.0`). It will be released once it's been tested on a real deploy, since an apply can only really be proven by running one.
+
+**Use it from another repo:**
+
+```yaml
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  terraform-plan:
+    uses: sheriffmj/sadia_vpc/.github/workflows/terraform-ci.yml@457861b7b0646c617fd631895f580c80f8e65983 # ci-v1.0.0
+    with:
+      working_directory: envs/prod
+      aws_region: us-east-1
+      test_directories: modules/network modules/app
+    secrets:
+      aws_role_arn: ${{ secrets.AWS_PLAN_ROLE }}
+```
+
+| Input | Default | What it does |
+|---|---|---|
+| `working_directory` | required | Root module to plan |
+| `aws_region` | required | Region for the provider and the AWS CLI |
+| `terraform_version` | `1.10.0` | Terraform version to install |
+| `test_directories` | `""` | Space-separated module folders to run `terraform test` in |
+| `trivy_severity` | `HIGH,CRITICAL` | Severities Trivy reports |
+| `trivy_exit_code` | `"0"` | `0` = report only, `1` = fail on findings |
+
+The only secret is `aws_role_arn`, passed explicitly (no `secrets: inherit`), so the workflow sees nothing else. The caller must grant `id-token: write`, or the OIDC login fails.
+
+**Versioning:**
+
+- Releases are tags named `ci-vMAJOR.MINOR.PATCH`. A new feature is a minor version, and a change that breaks callers (like renaming an input) is a major version.
+- Pin by commit SHA, with the tag in a comment, the same rule as every other action. A tag ruleset blocks moving or deleting `ci-v*` tags, so a release always means the same code.
+- Upgrades are a deliberate PR that bumps the SHA (Dependabot can open those).
+- This repo calls the template by local path (`./.github/workflows/terraform-ci.yml`), so a PR that changes it is tested with its own changes before it's released.
+
 
 ## TODO
 
@@ -190,7 +239,7 @@ The infrastructure is up. Next is making the cluster something you'd actually ru
 - Deactivate, then delete, the old IAM user's access key
 - Move sadia out of the management account into the `dev` account (the organization already has dev, prod, log archive, security tooling and shared services accounts)
 - ~~Separate plan and apply roles, OIDC trust scoped to exact subjects~~ done
-- Concurrency guard and fmt check on deploy
+- ~~Concurrency guard on deploy and destroy~~ done
 - Scope the apply role's permissions down from admin
 - ~~Branch protection on `main` (PR and passing plan required)~~ done
 - ~~Terraform tests for the VPC, EKS and SSM access modules, run in the plan workflow~~ done
@@ -198,7 +247,7 @@ The infrastructure is up. Next is making the cluster something you'd actually ru
 - More scripts: a one-command connect script (SSO login, tunnel, kubeconfig), an OIDC trust policy auditor, a vCPU capacity check, a nightly orphan finder, a post-deploy health check, and an image check once the pull-through cache is in
 - Upgrade the AWS provider to v6: switch `data.aws_region.current.name` to `.region`, test all three modules, then lift the `< 6.0` cap
 - Switch Trivy to blocking (`exit-code: 1`) once KMS is in (the public endpoint findings are already gone), and add the same scan to deploy as a last check
-- Turn the pipeline into a golden path: reusable workflows any environment calls in a few lines
+- ~~Reusable plan workflow, released as `ci-v1.0.0`~~ done. Next: a reusable apply workflow (`ci-v1.1.0`), tested on a real deploy, so `deploy.yml` and `destroy.yml` become short callers too
 - GitOps (Argo CD or Flux) for app deploys, so CI never holds cluster credentials
 
 **Cluster hardening**
