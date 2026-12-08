@@ -1,12 +1,3 @@
-resource "aws_vpc_security_group_ingress_rule" "endpoints_from_cluster" {
-  security_group_id            = var.endpoints_security_group_id
-  referenced_security_group_id = aws_eks_cluster.eks_cluster.vpc_config[0].cluster_security_group_id
-  ip_protocol                  = "tcp"
-  from_port                    = 443
-  to_port                      = 443
-  description                  = "HTTPS from EKS cluster SG to VPC endpoints"
-}
-
 resource "aws_eks_cluster" "eks_cluster" {
   name     = "${var.project_name}-eks-cluster"
   role_arn = aws_iam_role.eks_cluster.arn
@@ -24,9 +15,20 @@ resource "aws_eks_cluster" "eks_cluster" {
     endpoint_public_access  = length(var.public_access_cidrs) > 0
     public_access_cidrs     = length(var.public_access_cidrs) > 0 ? var.public_access_cidrs : null
   }
+
+  encryption_config {
+    provider {
+      key_arn = local.kms_key_arn
+    }
+    resources = ["secrets"]
+  }
   enabled_cluster_log_types = var.enabled_cluster_log_types
 
-  depends_on = [aws_iam_role_policy_attachment.eks_cluster_policy, aws_cloudwatch_log_group.eks_cluster_logs]
+  depends_on = [
+    aws_iam_role_policy_attachment.eks_cluster_policy,
+    aws_iam_role_policy.eks_cluster_kms,
+    aws_cloudwatch_log_group.eks_cluster_logs,
+  ]
 
   tags = {
     Name = "${var.project_name}-eks-cluster"
@@ -67,7 +69,8 @@ resource "aws_eks_node_group" "eks_node_group" {
 }
 
 resource "aws_cloudwatch_log_group" "eks_cluster_logs" {
-  name              = "/aws/eks/${var.project_name}-eks-cluster/cluster"
+  name              = local.log_group_name
+  kms_key_id        = local.kms_key_arn
   retention_in_days = var.retention_in_days
 
   tags = {

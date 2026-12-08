@@ -10,50 +10,16 @@ on:
 permissions:
   id-token: write
   contents: read
-env:
-  TF_INPUT: "false"
 
 jobs:
   destroy:
     if: github.event.inputs.confirm == 'yes'
-    runs-on: ubuntu-latest
-    environment: dev
-    concurrency:
-      group: deploy-dev
-      cancel-in-progress: false
-    defaults:
-      run:
-        working-directory: envs/dev
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0     
-
-      - name: configure AWS credentials using OIDC
-        uses: aws-actions/configure-aws-credentials@ececac1a45f3b08a01d2dd070d28d111c5fe6722 # v4.1.0
-        with:
-          role-to-assume: ${{ secrets.AWS_IAM_ROLE }}
-          aws-region: ${{ vars.REGION }}
-
-      - name: Mask account ID
-        run: echo "::add-mask::$(aws sts get-caller-identity --query Account --output text)"
-
-      - name: Set up Terraform
-        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
-        with:
-          terraform_version: 1.10.0
-
-      - name: Initialize Terraform
-        run: terraform init
-
-      - name: Plan Terraform destruction
-        run: terraform plan -destroy -out=tfdestroy -lock-timeout=5m
-       
-      - name: Apply Terraform destruction
-        run: terraform apply -auto-approve tfdestroy
-
-      # EKS can recreate its log group while the cluster shuts down,
-      # which then breaks the next deploy with "log group already exists".
-      - name: Remove EKS log group recreated during destroy
-        run: |
-          aws logs delete-log-group \
-            --log-group-name /aws/eks/sadia-eks-cluster/cluster || true
+    uses: ./.github/workflows/reusable-terraform-apply.yml
+    with:
+      working_directory: envs/dev
+      aws_region: ${{ vars.REGION }}
+      environment: dev
+      destroy: true
+      cleanup_log_groups: /aws/eks/sadia-eks-cluster/cluster
+    secrets:
+      aws_role_arn: ${{ secrets.AWS_IAM_ROLE }}

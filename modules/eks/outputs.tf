@@ -21,3 +21,8 @@ output "api_access_security_group_id" {
   value       = aws_security_group.api_access.id
   description = "The SG on the control plane ENIs that controls private API access"
 }
+
+output "kms_key_arn" {
+  value       = local.kms_key_arn
+  description = "KMS key encrypting Kubernetes secrets and the control plane log group"
+}

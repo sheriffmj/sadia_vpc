@@ -37,6 +37,10 @@ Why: with every option off, the cluster still works, but nobody can use kubectl.
 **SSO roles looked up by pattern, not hard-coded.**
 Why: Identity Center names its roles `AWSReservedSSO_<permission set>_<random suffix>`, and the suffix differs per account. `data "aws_iam_roles"` finds them with an exact pattern (`[0-9a-f]{16}$`), and `one()` fails the plan if it finds zero or two, so a missing or duplicate role never silently grants nothing or the wrong thing. It also means no ARN with the account ID has to be stored anywhere.
 
+**The EKS module creates the KMS key.**
+Why: dev doesn't pass `kms_key_arn`, so the module creates a key with rotation on, and secrets and control plane logs use it. Dev is destroyed after each test, so each deploy makes a new key and each destroy schedules it for deletion after 7 days. That costs cents, and there's no cluster to replace when the key changes.
+Trade-off: in a company, a long-lived key owned by a platform or security team would be passed in instead, so destroying an environment never touches the key. That's on the TODO list, and the module already supports it (tested).
+
 **PlatformAdmin gets `admin`, ReadOnly gets `view`.**
 Why: read-only by default, with admin only when needed.
 
@@ -102,4 +106,5 @@ Then start the tunnel and set up kubeconfig as described in `modules/ssm_access/
 - To add a node group, add another entry under `node_groups`. No module change needed.
 - `availability_zone_count` can't go above 5 here: us-east-1 has 6 AZs, and `use1-az3` is excluded.
 - Check your EC2 vCPU quota before scaling up. 3 × m5.xlarge is 12 vCPU, but 9 is 36 and the full `max_size` of 12 is 48. New accounts can start at 32, which is how my first 9-node deploy got 8 nodes and then stuck until the node group failed. Check it with `aws service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A`, and request an increase (this account is at 48, enough for `max_size` 12).
+- **After a destroy, the KMS console shows the old key as "Pending deletion"** for 7 days. That's expected. It isn't used anymore, and the next apply creates a new key.
 - If an apply fails with "log group already exists", EKS recreated `/aws/eks/<cluster>/cluster` during an earlier destroy. The destroy workflow deletes it as its last step, but a destroy run locally doesn't, so delete it by hand and re-run.

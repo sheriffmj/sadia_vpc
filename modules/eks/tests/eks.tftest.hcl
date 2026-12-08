@@ -5,6 +5,12 @@ mock_provider "aws" {
       region = "us-east-1"
     }
   }
+
+  mock_data "aws_caller_identity" {
+    defaults = {
+      account_id = "123456789012"
+    }
+  }
 }
 
 
@@ -179,4 +185,51 @@ run "rejects_open_public_cidr" {
   }
 
   expect_failures = [var.public_access_cidrs]
+}
+
+run "creates_kms_key_by_default" {
+  command = plan
+
+  assert {
+    condition     = length(aws_kms_key.eks) == 1 && length(aws_kms_alias.eks) == 1
+    error_message = "With no kms_key_arn, the module must create a key and an alias."
+  }
+
+  assert {
+    condition     = aws_kms_key.eks[0].enable_key_rotation == true
+    error_message = "The created key must have rotation on."
+  }
+}
+
+run "uses_passed_kms_key" {
+  command = plan
+
+  variables {
+    kms_key_arn = "arn:aws:kms:us-east-1:123456789012:key/11111111-2222-3333-4444-555555555555"
+  }
+
+  assert {
+    condition     = length(aws_kms_key.eks) == 0
+    error_message = "With kms_key_arn set, the module must not create a key."
+  }
+
+  assert {
+    condition     = aws_eks_cluster.eks_cluster.encryption_config[0].provider[0].key_arn == var.kms_key_arn
+    error_message = "Secrets must be encrypted with the passed key."
+  }
+
+  assert {
+    condition     = aws_cloudwatch_log_group.eks_cluster_logs.kms_key_id == var.kms_key_arn
+    error_message = "The log group must be encrypted with the passed key."
+  }
+}
+
+run "rejects_short_kms_deletion_window" {
+  command = plan
+
+  variables {
+    kms_deletion_window_in_days = 6
+  }
+
+  expect_failures = [var.kms_deletion_window_in_days]
 }

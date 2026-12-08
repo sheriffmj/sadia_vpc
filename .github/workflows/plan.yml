@@ -27,7 +27,7 @@ jobs:
         run: python3 scripts/check_action_pins.py
 
   terraform-plan:
-    uses: ./.github/workflows/terraform-ci.yml
+    uses: ./.github/workflows/reusable-terraform-plan.yml
     with:
       working_directory: envs/dev
       aws_region: ${{ vars.REGION }}
