@@ -215,5 +215,6 @@ Next: a second run with a different CIDR (like `172.16.0.0/16`) to prove nothing
 - **Some endpoints and instance types aren't available in every AZ.** If something fails with an AZ error, check the AZ first, and add it to `excluded_az_ids` if needed.
 - **Add endpoints as add-ons need them.** `elasticloadbalancing` for the Load Balancer Controller, `autoscaling` for an autoscaler, `sqs` and `pricing` for Karpenter.
 - `map_public_ip_on_launch = false` on public subnets.
+- **No VPC flow logs yet.** Trivy flags it (AWS-0178, MEDIUM). It's planned as an option, on by default, sending to S3 (the cheapest destination).
 - **AWS provider `>= 5.40, < 6.0`.** v6 renames `data.aws_region.current.name` to `.region` and may change other things. The cap keeps the tests and environments on the same major version until the module is tested on v6.
 - **Adding a database later:** put it in the DB subnets with the DB subnet group, in its own module that creates its security group allowing the EKS cluster SG on the database port.

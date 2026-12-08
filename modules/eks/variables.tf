@@ -109,3 +109,20 @@ variable "vpc_id" {
   description = "VPC the cluster runs in"
   type        = string
 }
+
+variable "kms_key_arn" {
+  description = "KMS key for secrets and log group encryption. null = the module creates one with rotation on"
+  type        = string
+  default     = null
+}
+
+variable "kms_deletion_window_in_days" {
+  description = "Days before a module-created KMS key is deleted after destroy"
+  type        = number
+  default     = 7
+
+  validation {
+    condition     = var.kms_deletion_window_in_days >= 7 && var.kms_deletion_window_in_days <= 30
+    error_message = "kms_deletion_window_in_days must be between 7 and 30."
+  }
+}

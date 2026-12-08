@@ -30,3 +30,14 @@ resource "aws_vpc_security_group_ingress_rule" "api_from_cidrs" {
   to_port           = 443
   description       = "HTTPS to the EKS API from ${each.value}"
 }
+
+# Adds a rule to the endpoints SG (owned by the VPC module). In a zero-egress VPC,
+# nodes can't reach ECR, STS or EKS without it, and never join the cluster.
+resource "aws_vpc_security_group_ingress_rule" "endpoints_from_cluster" {
+  security_group_id            = var.endpoints_security_group_id
+  referenced_security_group_id = aws_eks_cluster.eks_cluster.vpc_config[0].cluster_security_group_id
+  ip_protocol                  = "tcp"
+  from_port                    = 443
+  to_port                      = 443
+  description                  = "HTTPS from EKS cluster SG to VPC endpoints"
+}

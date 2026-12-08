@@ -11,8 +11,9 @@ It goes into private subnets that reach AWS through interface endpoints, like th
 - Sizing, Kubernetes version, AMI and logging are all inputs.
 - The region comes from the caller's provider, so there's no region input to get wrong.
 - Required inputs are the things a caller has to decide. Everything else has a sensible default.
-- **Secure by default.** With only the required inputs, the API is private, nothing outside the cluster can reach it, and nobody has access.
+- **Secure by default.** With only the required inputs, the API is private, nothing outside the cluster can reach it, nobody has access, and Kubernetes secrets and control plane logs are encrypted with a KMS key that has rotation on.
 - **It doesn't care how people get in.** Who can use the cluster is a map of IAM roles (`access_entries`), and how they reach the private API is a list of SGs or CIDRs. SSO roles, a VPN, an SSM host or a zero-trust tool all plug in the same way.
+- **Bring your own key.** Leave `kms_key_arn` empty and the module creates a key. Pass a key ARN (for example, one a security team owns) and the module uses it and creates none.
 - Bootstrap admin is off, so the result is the same whether a person or a CI role runs `apply`.
 - Tested on its own with a mocked provider (see Testing).
 
@@ -26,11 +27,21 @@ Trade-off: with the public endpoint off, someone has to provide a private path i
 
 **Access entries as a map of roles and policies.**
 Why: a company has several kinds of users (platform admins, read-only, a team limited to its own namespace). Each entry is an IAM principal, a policy (`admin`, `edit`, `view`) and optional namespaces, so adding a person or team is a tfvars change. The module doesn't care whether the role comes from SSO, a pipeline or an IAM user.
-Trade-off: `admin` is cluster-wide only. Namespace access uses `edit` or `view` (validated at plan).
+Trade-off: `admin` maps to `AmazonEKSClusterAdminPolicy` (Kubernetes `cluster-admin`), so it's cluster-wide only. Namespace access uses `edit` or `view` (validated at plan), so each word means one thing.
 
 **A module-owned SG on the control plane ENIs controls private API access.**
 Why: the cluster SG is created by EKS and is also on every node, so a rule there would open 443 to the nodes too. The `api_access` SG is created by this module and attached through `vpc_config`, so it only sits on the control plane ENIs. It starts with no rules, and callers add SGs or CIDRs through inputs.
 Trade-off: changing `security_group_ids` on an existing cluster may replace it. It was added while the stack was down.
+
+**Secrets and control plane logs encrypted with one KMS key.**
+Why: without `encryption_config`, Kubernetes secrets are only protected by AWS-managed disk encryption, and you don't control the key. With a customer managed key you control rotation, access and audit (every use is in CloudTrail). The control plane logs include the audit log, so they use the same key. The key policy only lets CloudWatch Logs use the key for this cluster's log group.
+Trade-off: secrets encryption is one-way. It can't be turned off, and changing `kms_key_arn` later replaces the cluster. Pick the key path before the first deploy.
+
+**The module creates a key unless one is passed in.**
+Why: a new user gets encryption with zero setup, and a company with central key management passes its own key. The rest of the module uses one local (`kms_key_arn`), so it works the same on both paths. The created key has rotation on and a 7-day deletion window by default, which suits stacks that are often destroyed. Production can raise it to 30.
+
+**The cluster role can only use the key.**
+Why: the cluster role gets `Encrypt`, `Decrypt`, `ListGrants` and `DescribeKey` on that one key, nothing else. The grant EKS needs is created with the **deploying** role's credentials at cluster creation, so `kms:CreateGrant` stays off the runtime role. The cluster waits for this policy (`depends_on`), so it can use the key from the start.
 
 **Bootstrap creator admin off, access granted explicitly.**
 Why: with bootstrap on, whoever runs the first `apply` silently becomes admin, which differs between a laptop and CI. If the declared admin is the same identity, the two entries collide (`ResourceInUseException`). Declaring access explicitly is predictable and auditable.
@@ -53,7 +64,7 @@ Why: the module exists for clusters with no internet route, where nodes can only
 Why: without it, nodes can boot before they can reach ECR, STS and EKS, and fail to join. With no internet route there's no fallback. The rule uses the VPC module's `endpoints_sg_id`, which itself waits for the endpoints, so callers don't need a module-level `depends_on`.
 
 **The log group is created before the cluster.**
-Why: otherwise EKS creates its own log group with no retention, so logs pile up forever and Terraform doesn't manage it.
+Why: otherwise EKS creates its own log group with no retention and no KMS key, so logs pile up forever and Terraform doesn't manage it.
 
 **Node groups time out at 25 minutes, not 60.**
 Why: a healthy node group is ready in 5 to 15 minutes. Slower than that, it's almost always stuck (vCPU quota, no capacity, nodes that can't join), and the default 60 minutes just delays finding out. Delete keeps the default, since draining nodes can take a while.
@@ -69,15 +80,16 @@ Why: in a cluster with no egress, SSM Session Manager is the only way into a nod
 
 | Area | What gets created |
 |---|---|
-| Cluster | `aws_eks_cluster` named `<project_name>-eks-cluster` |
+| Cluster | `aws_eks_cluster` named `<project_name>-eks-cluster`, with secrets encrypted by the KMS key |
 | API endpoint | Private always on. Public only when `public_access_cidrs` isn't empty, limited to those CIDRs |
 | API access | `<project_name>-eks-api-access-sg` on the control plane ENIs, with 443 from each SG in `api_access_security_group_ids` and each CIDR in `api_access_cidrs` |
 | Nodes | One managed node group per `node_groups` entry, named `<project_name>-eks-node-group-<key>`, across the private subnets |
 | Endpoints access | 443 ingress on the endpoints SG from the cluster SG |
-| Cluster IAM | `<project_name>-<region>-eks-cluster-role` with `AmazonEKSClusterPolicy` |
+| KMS | Only when `kms_key_arn` is empty: a key with rotation on and alias `alias/<project_name>-eks` |
+| Cluster IAM | `<project_name>-<region>-eks-cluster-role` with `AmazonEKSClusterPolicy`, plus inline policy `<project_name>-eks-cluster-kms` to use the key |
 | Node IAM | `<project_name>-<region>-eks-nodegroup-role` with `AmazonEKSWorkerNodePolicy`, `AmazonEKS_CNI_Policy`, `AmazonEC2ContainerRegistryReadOnly`, `AmazonSSMManagedInstanceCore` (shared by all node groups) |
 | Access | One access entry and policy association per `access_entries` entry |
-| Logs | CloudWatch log group, created before the cluster so retention applies |
+| Logs | CloudWatch log group encrypted with the KMS key, created before the cluster so retention applies |
 
 ## Usage
 
@@ -116,6 +128,9 @@ module "eks" {
   api_access_security_group_ids = { ssm_access = module.ssm_access.security_group_id }
   api_access_cidrs              = []   # e.g. a VPN client range
   public_access_cidrs           = []   # e.g. ["203.0.113.5/32"] for a solo setup
+
+  # Leave out to have the module create a key. Set to use your own.
+  # kms_key_arn = "arn:aws:kms:<region>:<account-id>:key/<key-id>"
 }
 ```
 
@@ -145,6 +160,8 @@ Identity is the same in all three: `access_entries` maps the roles people sign i
 | `api_access_security_group_ids` | map(string) | `{}` | Name => SG allowed to the private API on 443 |
 | `api_access_cidrs` | list(string) | `[]` | Private CIDRs allowed to the private API on 443. `0.0.0.0/0` rejected |
 | `public_access_cidrs` | list(string) | `[]` | CIDRs allowed to the public API. Empty = no public endpoint. `0.0.0.0/0` rejected |
+| `kms_key_arn` | string | `null` | KMS key for secrets and the log group. `null` = the module creates one |
+| `kms_deletion_window_in_days` | number | `7` | Waiting period before a module-created key is deleted. 7 to 30 |
 | `nodes_ami_type` | string | `AL2023_x86_64_STANDARD` | AMI type for all node groups |
 | `auth_mode` | string | `API_AND_CONFIG_MAP` | Cluster authentication mode |
 | `retention_in_days` | number | `90` | Log retention (must be a value CloudWatch accepts) |
@@ -160,6 +177,7 @@ Identity is the same in all three: `access_entries` maps the roles people sign i
 | `eks_cluster_security_group_id` | Cluster SG created by EKS |
 | `api_access_security_group_id` | SG on the control plane ENIs that controls private API access |
 | `log_group_name` | CloudWatch log group name |
+| `kms_key_arn` | KMS key encrypting secrets and the log group, created or passed in |
 
 ## Access
 
@@ -167,6 +185,14 @@ Identity is the same in all three: `access_entries` maps the roles people sign i
 - Role ARNs can include a path, so SSO roles (`role/aws-reserved/sso.amazonaws.com/...`) work as-is. Use the role ARN, not `assumed-role/...`.
 - `view` maps to the Kubernetes `view` role: namespaced resources only, so it can list pods but not nodes. `AmazonEKSAdminViewPolicy` would show everything, including Secrets, so it isn't offered by default.
 - A CI role that only runs Terraform doesn't need an access entry, since everything here is the EKS API, not the Kubernetes API.
+
+## Encryption
+
+- **What's encrypted:** Kubernetes Secrets (envelope encryption in etcd) and the control plane log group.
+- **The role that runs `apply` needs `kms:CreateGrant` and `kms:DescribeKey` on the key.** EKS creates its grant with the caller's credentials. Admin roles have this already. Keep it in mind when scoping down a CI apply role.
+- **Passing your own key:** its key policy must allow IAM policies in the account to use it (the standard `root` statement), and must let `logs.<region>.amazonaws.com` use it for `/aws/eks/<project_name>-eks-cluster/cluster`. Otherwise the log group or the cluster fails to create.
+- **The key ARN must be known at plan.** Pass a key that already exists (another stack, a data source lookup), not one created in the same apply, or Terraform can't decide whether to create its own.
+- **Cost:** a customer managed key is about $1/month, billed hourly. A short-lived test stack costs cents.
 
 ## Scaling
 
@@ -192,11 +218,14 @@ Identity is the same in all three: `access_entries` maps the roles people sign i
 | `namespaces_give_namespace_scope` | Namespaces turn the scope to `namespace` |
 | `api_access_from_security_group` | An SG passed in gets 443 to the API |
 | `public_cidr_turns_on_public_endpoint` | A public CIDR turns the public endpoint on |
+| `creates_kms_key_by_default` | With no `kms_key_arn`, a key and alias are created, with rotation on |
+| `uses_passed_kms_key` | A passed key is used for secrets and the log group, and no key is created |
 | `rejects_unknown_policy` | A policy other than `admin`, `edit` or `view` fails |
 | `rejects_namespaced_admin` | `admin` with namespaces fails |
 | `rejects_open_api_cidr` | `0.0.0.0/0` in `api_access_cidrs` fails |
 | `rejects_open_public_cidr` | `0.0.0.0/0` in `public_access_cidrs` fails |
 | `rejects_single_subnet` | Fewer than 2 subnets fails |
+| `rejects_short_kms_deletion_window` | A deletion window under 7 days fails |
 
 ```
 cd modules/eks
@@ -214,7 +243,9 @@ Things a caller can't change without editing the module yet:
 - **The same `project_name` in the same region and account collides.** Give each environment its own `project_name`.
 - **No CA data or OIDC issuer outputs.** These are needed for the `helm`/`kubernetes` providers and for IRSA.
 - **No managed add-ons.** VPC CNI, CoreDNS and kube-proxy run at whatever versions EKS installs.
-- **No KMS encryption or launch template options.**
+- **No launch template options.** Node EBS volumes use the account's default encryption, not the module's key.
+- **No namespace-admin policy.** `admin` is cluster-wide only. `AmazonEKSAdminPolicy` could be added as a fourth option.
+- **Standard AWS partition only.** ARNs are written as `arn:aws:...`. GovCloud and China need partition-aware ARNs (`data "aws_partition"`).
 - **Sizes and retention values aren't validated yet.**
 
 ## Notes
@@ -222,5 +253,6 @@ Things a caller can't change without editing the module yet:
 - **Images must come from ECR.** Public registry pulls fail with `ImagePullBackOff`. The EKS add-ons pull from AWS-managed ECR, so they work.
 - **The cluster SG allows all outbound**, so no egress rules are needed here.
 - **EKS can recreate the log group during destroy.** It writes a last batch of logs while shutting down, after Terraform has deleted the group. The next apply then fails with "log group already exists". The destroy workflow deletes it as a final step.
-- **AWS provider `>= 5.40, < 6.0`.** The floor is for access entries. The cap is there because v6 renames `data.aws_region.current.name` (used in the IAM role names) to `.region`, and the module hasn't been tested on v6 yet.
-- **Trivy:** AWS-0039 flags that Kubernetes secrets aren't encrypted with a KMS key yet, which is planned. With the public endpoint off, AWS-0040 and AWS-0041 no longer fire. The log group isn't KMS-encrypted yet either.
+- **A destroyed key waits before deletion.** After `destroy`, a module-created key is "Pending deletion" for `kms_deletion_window_in_days`, and can be restored until then. A new apply creates a new key, so there's no clash.
+- **AWS provider `>= 5.40, < 6.0`.** The floor is for access entries. The cap is there because v6 renames `data.aws_region.current.name` (used in the IAM role names and the key policy) to `.region`, and the module hasn't been tested on v6 yet.
+- **Trivy:** clean for this module. Secrets and log encryption (AWS-0039, AWS-0017) are covered by the KMS key, and with the public endpoint off, AWS-0040 and AWS-0041 don't fire.

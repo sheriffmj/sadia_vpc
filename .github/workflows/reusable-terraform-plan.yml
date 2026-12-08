@@ -1,4 +1,4 @@
-name: Terraform CI (reusable)
+name: Terraform plan (reusable)
 
 on:
   workflow_call:
@@ -24,9 +24,9 @@ on:
         type: string
         default: "HIGH,CRITICAL"
       trivy_exit_code:
-        description: "0 = report only, 1 = fail the job on findings"
+        description: "1 = fail the job on findings (default), 0 = report only"
         type: string
-        default: "0"
+        default: "1"
     secrets:
       aws_role_arn:
         description: "IAM role to assume through OIDC"

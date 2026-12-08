@@ -1,0 +1,98 @@
+name: Terraform apply (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      working_directory:
+        description: "Folder of the root module, e.g. envs/dev"
+        type: string
+        required: true
+      aws_region:
+        description: "AWS region for the provider and the AWS CLI"
+        type: string
+        required: true
+      environment:
+        description: "GitHub environment that gates the run (approvals, branch rules) and scopes the OIDC trust"
+        type: string
+        required: true
+      terraform_version:
+        description: "Terraform version to install"
+        type: string
+        default: "1.10.0"
+      destroy:
+        description: "true = plan and apply a destroy"
+        type: boolean
+        default: false
+      cleanup_log_groups:
+        description: "Space-separated CloudWatch log groups to delete after a destroy (EKS can recreate its log group while shutting down)"
+        type: string
+        default: ""
+    secrets:
+      aws_role_arn:
+        description: "IAM role to assume through OIDC"
+        required: true
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: terraform-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      TF_INPUT: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@ececac1a45f3b08a01d2dd070d28d111c5fe6722 # v4.1.0
+        with:
+          role-to-assume: ${{ secrets.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Mask account ID
+        run: echo "::add-mask::$(aws sts get-caller-identity --query Account --output text)"
+
+      - name: Initialize Terraform
+        working-directory: ${{ inputs.working_directory }}
+        run: terraform init
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive .
+
+      - name: Validate
+        working-directory: ${{ inputs.working_directory }}
+        run: terraform validate
+
+      - name: Plan
+        working-directory: ${{ inputs.working_directory }}
+        env:
+          DESTROY: ${{ inputs.destroy }}
+        run: |
+          if [ "$DESTROY" = "true" ]; then
+            terraform plan -destroy -lock-timeout=5m -no-color -out=tfplan
+          else
+            terraform plan -lock-timeout=5m -no-color -out=tfplan
+          fi
+
+      - name: Apply
+        working-directory: ${{ inputs.working_directory }}
+        run: terraform apply -lock-timeout=5m -auto-approve tfplan
+
+      - name: Clean up log groups after destroy
+        if: inputs.destroy && inputs.cleanup_log_groups != ''
+        env:
+          LOG_GROUPS: ${{ inputs.cleanup_log_groups }}
+        run: |
+          for group in $LOG_GROUPS; do
+            aws logs delete-log-group --log-group-name "$group" || true
+          done

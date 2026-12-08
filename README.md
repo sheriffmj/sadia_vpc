@@ -7,11 +7,11 @@ Nothing in the private subnets can reach the internet. There's no NAT gateway an
 **At a glance**
 
 - **Network:** a 3-AZ VPC with zero egress, 9 interface endpoints and an S3 gateway endpoint
-- **Cluster:** EKS with a private-only API, managed node groups on AL2023, and access granted explicitly through access entries
+- **Cluster:** EKS with a private-only API, managed node groups on AL2023, access granted explicitly through access entries, and Kubernetes secrets and control plane logs encrypted with KMS
 - **Access:** engineers sign in with SSO (IAM Identity Center, MFA, no access keys) and reach the API through an SSM tunnel. No public endpoint, no IP allowlist, no SSH
 - **Code:** three reusable modules (`vpc`, `eks`, `ssm_access`), each with its own tests. Environments only hold values
-- **CI/CD:** GitHub Actions with OIDC and no stored keys. Every PR runs the module tests, a plan and a Trivy scan, deploys wait for my approval, and `main` only changes through a PR with a passing plan
-- **Status:** the infrastructure, access model and pipeline are done, and the plan is a reusable, versioned workflow (`ci-v1.0.0`). Next is the reusable apply workflow, getting images in through ECR, and then a sample app with monitoring
+- **CI/CD:** GitHub Actions with OIDC and no stored keys. Every PR runs the module tests, a plan and a Trivy scan that blocks HIGH and CRITICAL findings, deploys wait for my approval, and `main` only changes through a PR with a passing plan
+- **Status:** the infrastructure, access model and pipeline are done, and plan and apply are reusable, versioned workflows (`ci-v2.0.0`). Next is getting images in through ECR, then a sample app with monitoring
 
 ![Architecture](docs/architecture.svg)
 
@@ -19,7 +19,7 @@ Nothing in the private subnets can reach the internet. There's no NAT gateway an
 
 ```
 sadia/
-├── .github/workflows/  # plan, deploy, destroy
+├── .github/workflows/  # callers (plan, deploy, destroy) and reusable templates (reusable-*)
 ├── docs/               # architecture diagram (SVG)
 ├── envs/dev/           # backend, provider, tfvars, module calls, SSO lookups
 ├── modules/
@@ -55,6 +55,10 @@ Trade-off: connecting takes a tunnel and a kubeconfig tweak (`tls-server-name`),
 **Each module creates security groups only for what it owns.**
 Why: the VPC module owns the endpoints, so it owns their security group. The EKS module opens its own access to them. Workloads bring their own security groups. Nothing ships unused permissions, and zero egress is enforced by routing, so a loose security group can't open a path to the internet.
 
+**Secrets and control plane logs encrypted with KMS.**
+Why: Kubernetes Secrets are stored in etcd, and the control plane logs include the audit log. With a customer managed key, I control rotation and access, and every use of the key is in CloudTrail. The EKS module creates a key with rotation on, or uses one passed in, which is how a company with a central security team would run it.
+Trade-off: secrets encryption can't be turned off, and changing the key replaces the cluster. Dev uses a module-created key, so each deploy makes a new one and each destroy schedules it for deletion. That's fine for a stack that's often down, and costs cents. A long-lived key in its own stack is on the TODO list.
+
 **Explicit cluster access, bootstrap admin off.**
 Why: access is the same whether `apply` runs from a laptop or from CI. Nobody gets a hidden admin entry just for running Terraform, and the CI role never needs Kubernetes access.
 Trade-off: if no access entry is declared, nobody can get in. Dev declares the two SSO roles, found by name pattern so no ARN is hard-coded.
@@ -63,7 +67,7 @@ Trade-off: if no access entry is declared, nobody can get in. Dev declares the t
 Why: Terraform 1.10 locks in S3 itself, so there's no DynamoDB table to create, pay for or manage.
 
 **Plan on the PR, apply on merge, behind an approval.**
-Why: the PR shows the plan and a Trivy scan before anything is merged. Merging starts the deploy, but it waits in the `dev` GitHub environment until I approve it, and only `main` can deploy there. Destroy goes through the same approval on top of typing `yes`. CI reaches AWS through OIDC, so there are no stored access keys.
+Why: the PR shows the plan and a Trivy scan before anything is merged, and a HIGH or CRITICAL finding fails the required check, so it can't be merged. Merging starts the deploy, but it waits in the `dev` GitHub environment until I approve it, and only `main` can deploy there. Destroy goes through the same approval on top of typing `yes`. CI reaches AWS through OIDC, so there are no stored access keys.
 Trade-off: you approve before the deploy's own plan runs, so you're trusting the plan you reviewed on the PR. Splitting plan and apply into two jobs would fix that, but it means passing the plan file as an artifact, and on a public repo anyone could download it with account details inside.
 
 **Two CI roles, each trusting exactly one kind of job.**
@@ -81,6 +85,10 @@ Trade-off: the ruleset doesn't require a reviewer's approval, because GitHub won
 **Every action pinned to a commit SHA, and a script enforces it.**
 Why: in March 2026, attackers moved most of `trivy-action`'s version tags to malicious commits that stole CI secrets. A tag can be moved, but a SHA can't, so the code that runs is the code I checked. It matters for every action, not just Trivy: `id-token: write` covers the whole job, so any step could request an AWS token. `scripts/check_action_pins.py` runs on every PR and fails if any `uses:` line isn't a full 40-character SHA, so an unpinned action can't be merged.
 Trade-off: pinned actions don't get updates on their own. Each upgrade is a deliberate PR that bumps the SHA (Dependabot can open those).
+
+**Reusable workflows: safety rules in the template, preferences in the caller.**
+Why: plan and apply are reusable workflows that callers can't change the steps of. Anything that protects the account lives in the template: the apply runs in the GitHub environment the caller names (so the approval and the apply role's trust both apply), a concurrency group per environment means an apply and a destroy can never overlap, and Trivy blocks by default. Things that are only convenience, like cancelling an outdated PR plan, are set by the caller. Only one secret is passed in, explicitly, so a template sees nothing else.
+Trade-off: the pinning checker isn't in the template yet, because the script lives in this repo. Packaging it as a composite action is on the TODO list.
 
 **Lock file committed. One tfvars file, nothing sensitive in it.**
 Why: the lock file pins the exact provider build, so every machine and CI run gets the same one. `terraform.tfvars` holds every value and is committed, so local and CI read one copy and can't drift. My IP and admin ARN used to live in a gitignored `secrets.auto.tfvars` and in GitHub secrets. With SSO and a private API, neither is needed, so the file and the secrets are gone.
@@ -136,6 +144,11 @@ Why: the lock file pins the exact provider build, so every machine and CI run ge
 - Released it as `ci-v1.0.0` (an annotated tag, plus a GitHub Release with the pinned `uses:` line). Protected `ci-v*` tags with a tag ruleset. The first delete test went through because the pattern was `ci.*`. Fixed it, and the second test was rejected
 - Added a concurrency guard to deploy and destroy (`deploy-dev`, no cancelling), so an apply and a destroy can never overlap, and a second deploy waits instead of cutting the first one off
 - Set this repo's Git email to GitHub's noreply address after the tag showed my personal email, and turned on GitHub's block for pushes that expose it
+- Ran a local Trivy baseline before the KMS work. A plain `trivy config .` showed five control plane logging findings (AWS-0038), but they were false: Trivy couldn't see dev's tfvars. With `--tf-vars`, the real list was three: secrets not encrypted (AWS-0039, HIGH), log group not encrypted (AWS-0017, LOW) and no VPC flow logs (AWS-0178, MEDIUM)
+- Added KMS to the EKS module: Kubernetes secrets and the control plane log group use one key. The module creates it (rotation on, 7-day deletion window) or uses a passed `kms_key_arn`. The key policy lets CloudWatch Logs use it for this cluster's log group only, and the cluster role can only use the key, not grant it. Three new tests cover both key paths and the deletion window (14 in the module). Trivy's AWS-0039 and AWS-0017 are gone, so the plan scan has no HIGH or CRITICAL findings left
+- Made Trivy blocking. It's now the template's default (`trivy_exit_code: "1"`), so a HIGH or CRITICAL finding fails the PR
+- Built a reusable apply workflow (`reusable-terraform-apply.yml`): it plans to a file and applies that exact file, runs in the environment the caller names, has a per-environment concurrency group, and can do a destroy with log group cleanup. `deploy.yml` and `destroy.yml` are now short callers
+- Renamed the plan template from `terraform-ci.yml` to `reusable-terraform-plan.yml`, so templates and callers are easy to tell apart (GitHub doesn't allow subfolders in `.github/workflows`). The rename breaks callers' `uses:` paths, so the release with both templates is `ci-v2.0.0`
 
 ## Run it
 
@@ -148,36 +161,48 @@ terraform init && terraform plan && terraform apply
 
 To use kubectl, open an SSM tunnel to the private API and point kubeconfig at it. The steps are in `modules/ssm_access/README.md`.
 
-Destroy when done. The stack is about $0.96/hr: 3 × m5.xlarge (about $0.58), 27 endpoint ENIs (about $0.27), the control plane ($0.10) and the SSM host (about $0.01).
+Destroy when done. The stack is about $0.96/hr: 3 × m5.xlarge (about $0.58), 27 endpoint ENIs (about $0.27), the control plane ($0.10) and the SSM host (about $0.01). The KMS key adds about $1/month, billed hourly, so a few cents per test.
 
 ## CI/CD
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| Plan | Every PR to `main` (required checks: `pin-check`, `terraform-plan / plan`) | Pinning checker and its tests, then the reusable CI workflow: VPC, EKS and SSM access module tests, fmt check, validate, plan and a Trivy scan |
-| Deploy | Merge to `main` (or manual), then approval in the `dev` environment | plan and apply |
-| Destroy | Manual, type `yes`, then approval in the `dev` environment | destroy plan and apply |
+| Plan | Every PR to `main` (required checks: `pin-check`, `terraform-plan / plan`) | Pinning checker and its tests, then the reusable plan template: VPC, EKS and SSM access module tests, fmt check, validate, plan and a Trivy scan that fails on HIGH or CRITICAL |
+| Deploy | Merge to `main` (or manual), then approval in the `dev` environment | The reusable apply template: plan to a file, apply that file |
+| Destroy | Manual, type `yes`, then approval in the `dev` environment | The reusable apply template with `destroy: true`: destroy plan, apply, then delete the EKS log group if EKS recreated it |
 
 All three use OIDC, so there are no AWS keys in GitHub. Plan assumes a read-only role (`AWS_PLAN_ROLE`) that only PR runs can use. Deploy and destroy assume the apply role (`AWS_IAM_ROLE`), which only jobs in the approved `dev` environment can use. Both role ARNs are secrets, and the account ID is masked in the logs. The only repo variable is `REGION`.
 
 ## Reusable CI (golden path)
 
-`.github/workflows/terraform-ci.yml` is a reusable workflow (`on: workflow_call`). Any repo or environment can run the same checks by calling it, instead of copying the steps. Released as `ci-v1.0.0`.
+Two reusable workflows (`on: workflow_call`). Any repo or environment can run the same pipeline by calling them, instead of copying the steps. Both are released together as `ci-v2.0.0`.
 
-It runs, in order: module tests, OIDC login, account ID mask, `fmt -check`, `validate`, `plan` and a Trivy scan of the plan. A caller can't skip any of them.
+| Template | What it runs |
+|---|---|
+| `reusable-terraform-plan.yml` | Module tests, OIDC login, account ID mask, `fmt -check`, `validate`, `plan` and a Trivy scan of the plan |
+| `reusable-terraform-apply.yml` | OIDC login, account ID mask, `fmt -check`, `validate`, `plan` (or a destroy plan) to a file, then `apply` of that exact file. After a destroy, it can delete log groups that AWS recreated |
 
-**Scope:** this release covers the **plan** only. `deploy.yml` and `destroy.yml` still have their own steps. A reusable apply workflow is next (`ci-v1.1.0`). It will be released once it's been tested on a real deploy, since an apply can only really be proven by running one.
+A caller can't skip any step. The `reusable-` prefix marks the templates, since GitHub doesn't allow subfolders in `.github/workflows`. `plan.yml`, `deploy.yml` and `destroy.yml` are this repo's callers, and a working example of how to use the templates.
 
-**Use it from another repo:**
+**Use them from another repo:**
 
 ```yaml
+# plan.yml
+on:
+  pull_request:
+    branches: [main]
+
 permissions:
   id-token: write
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   terraform-plan:
-    uses: sheriffmj/sadia_vpc/.github/workflows/terraform-ci.yml@457861b7b0646c617fd631895f580c80f8e65983 # ci-v1.0.0
+    uses: sheriffmj/sadia_vpc/.github/workflows/reusable-terraform-plan.yml@<commit-sha> # ci-v2.0.0
     with:
       working_directory: envs/prod
       aws_region: us-east-1
@@ -186,24 +211,68 @@ jobs:
       aws_role_arn: ${{ secrets.AWS_PLAN_ROLE }}
 ```
 
+```yaml
+# deploy.yml
+on:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    uses: sheriffmj/sadia_vpc/.github/workflows/reusable-terraform-apply.yml@<commit-sha> # ci-v2.0.0
+    with:
+      working_directory: envs/prod
+      aws_region: us-east-1
+      environment: prod
+    secrets:
+      aws_role_arn: ${{ secrets.AWS_APPLY_ROLE }}
+```
+
+The full pinned `uses:` lines are in the `ci-v2.0.0` GitHub Release.
+
+**Plan inputs:**
+
 | Input | Default | What it does |
 |---|---|---|
 | `working_directory` | required | Root module to plan |
 | `aws_region` | required | Region for the provider and the AWS CLI |
 | `terraform_version` | `1.10.0` | Terraform version to install |
 | `test_directories` | `""` | Space-separated module folders to run `terraform test` in |
-| `trivy_severity` | `HIGH,CRITICAL` | Severities Trivy reports |
-| `trivy_exit_code` | `"0"` | `0` = report only, `1` = fail on findings |
+| `trivy_severity` | `HIGH,CRITICAL` | Severities Trivy checks |
+| `trivy_exit_code` | `"1"` | `1` = fail on findings, `0` = report only |
 
-The only secret is `aws_role_arn`, passed explicitly (no `secrets: inherit`), so the workflow sees nothing else. The caller must grant `id-token: write`, or the OIDC login fails.
+**Apply inputs:**
+
+| Input | Default | What it does |
+|---|---|---|
+| `working_directory` | required | Root module to apply |
+| `aws_region` | required | Region for the provider and the AWS CLI |
+| `environment` | required | GitHub environment the job runs in. Its approval rules and the role's OIDC trust apply |
+| `terraform_version` | `1.10.0` | Terraform version to install |
+| `destroy` | `false` | `true` = plan and apply a destroy |
+| `cleanup_log_groups` | `""` | Space-separated log groups to delete after a destroy, if AWS recreated them |
+
+Each template takes one secret, `aws_role_arn`, passed explicitly (no `secrets: inherit`), so it sees nothing else. The caller must grant `id-token: write`, or the OIDC login fails. Inputs reach scripts through `env`, not `${{ }}` inside `run`, so an input can't inject shell commands.
+
+**Built in, not up to the caller:**
+
+- The apply job runs in the named GitHub environment, so required approvals and the apply role's trust policy both apply.
+- Applies are grouped per environment (`terraform-<environment>`) and never cancelled, so an apply and a destroy can't overlap, and a second deploy waits for the first.
+- The apply uses the plan file it just made, so what's applied is exactly what was planned in that run.
+- Trivy blocks on HIGH and CRITICAL unless a caller sets `trivy_exit_code: "0"`.
 
 **Versioning:**
 
-- Releases are tags named `ci-vMAJOR.MINOR.PATCH`. A new feature is a minor version, and a change that breaks callers (like renaming an input) is a major version.
+- Releases are tags named `ci-vMAJOR.MINOR.PATCH`. A new feature is a minor version, and a change that breaks callers is a major version.
+- `ci-v1.0.0`: the plan template, as `terraform-ci.yml`.
+- `ci-v2.0.0`: adds the apply template. Breaking: the plan template is renamed to `reusable-terraform-plan.yml`, and Trivy now blocks by default. To upgrade, change the path in `uses:` and fix or accept any HIGH or CRITICAL findings.
 - Pin by commit SHA, with the tag in a comment, the same rule as every other action. A tag ruleset blocks moving or deleting `ci-v*` tags, so a release always means the same code.
 - Upgrades are a deliberate PR that bumps the SHA (Dependabot can open those).
-- This repo calls the template by local path (`./.github/workflows/terraform-ci.yml`), so a PR that changes it is tested with its own changes before it's released.
-
+- This repo calls the templates by local path (`./.github/workflows/reusable-terraform-*.yml`), so a PR that changes them is tested with its own changes before it's released.
 
 ## TODO
 
@@ -246,11 +315,13 @@ The infrastructure is up. Next is making the cluster something you'd actually ru
 - ~~Pin every action to a commit SHA, enforced by a script on every PR~~ done
 - More scripts: a one-command connect script (SSO login, tunnel, kubeconfig), an OIDC trust policy auditor, a vCPU capacity check, a nightly orphan finder, a post-deploy health check, and an image check once the pull-through cache is in
 - Upgrade the AWS provider to v6: switch `data.aws_region.current.name` to `.region`, test all three modules, then lift the `< 6.0` cap
-- Switch Trivy to blocking (`exit-code: 1`) once KMS is in (the public endpoint findings are already gone), and add the same scan to deploy as a last check
-- ~~Reusable plan workflow, released as `ci-v1.0.0`~~ done. Next: a reusable apply workflow (`ci-v1.1.0`), tested on a real deploy, so `deploy.yml` and `destroy.yml` become short callers too
+- ~~Switch Trivy to blocking~~ done. Next: add the same scan to the apply template as a last check before apply
+- ~~Reusable plan and apply workflows, released as `ci-v2.0.0`~~ done. Next: the pinning checker as a composite action, so other repos get it too
 - GitOps (Argo CD or Flux) for app deploys, so CI never holds cluster credentials
 
 **Cluster hardening**
-- KMS encryption for secrets (Trivy AWS-0039) and the log group, plus VPC flow logs
+- ~~KMS encryption for secrets and the log group~~ done
+- A long-lived KMS key in its own stack, passed to dev with `kms_key_arn` and looked up by alias, so destroying dev never touches the key
+- VPC flow logs in the VPC module, optional and on by default (Trivy AWS-0178)
 - EKS Pod Identity or IRSA for workload AWS access (Pod Identity needs the `eks-auth` endpoint)
 - Network policies, Pod Security Standards, PDBs and topology spread constraints
