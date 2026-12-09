@@ -9,6 +9,7 @@ It goes into private subnets that reach AWS through interface endpoints, like th
 - It takes a VPC ID, subnet IDs and an endpoints SG ID, not a VPC module, so any zero-egress VPC with private subnets and endpoints works.
 - Node groups are a map. One entry is one node group, so going from one group to several is a tfvars change, not a module edit.
 - Sizing, Kubernetes version, AMI and logging are all inputs.
+- Add-ons are a map too (`cluster_addons`). A team adds one, or pins a version, in tfvars.
 - The region comes from the caller's provider, so there's no region input to get wrong.
 - Required inputs are the things a caller has to decide. Everything else has a sensible default.
 - **Secure by default.** With only the required inputs, the API is private, nothing outside the cluster can reach it, nobody has access, and Kubernetes secrets and control plane logs are encrypted with a KMS key that has rotation on.
@@ -42,6 +43,17 @@ Why: a new user gets encryption with zero setup, and a company with central key 
 
 **The cluster role can only use the key.**
 Why: the cluster role gets `Encrypt`, `Decrypt`, `ListGrants` and `DescribeKey` on that one key, nothing else. The grant EKS needs is created with the **deploying** role's credentials at cluster creation, so `kms:CreateGrant` stays off the runtime role. The cluster waits for this policy (`depends_on`), so it can use the key from the start.
+
+**Every add-on is a managed EKS add-on, and EKS's own copies are turned off.**
+Why: by default, EKS installs unmanaged vpc-cni, kube-proxy and CoreDNS when it creates a cluster. Terraform doesn't track them and they don't upgrade with the cluster. With `bootstrap_self_managed_addons = false`, the cluster starts empty and only what's in `cluster_addons` gets installed, so every add-on and its version is in code. The add-ons use `OVERWRITE` on conflicts, so a change made by hand in the cluster is undone on the next apply.
+Trade-off: changing `bootstrap_self_managed_addons` replaces the cluster. It was added while the stack was down.
+
+**Add-ons install in two groups: before and after the nodes.**
+Why: vpc-cni, kube-proxy and the Pod Identity agent have to be running when a node starts, or it never becomes Ready (with EKS's own copies off, nothing else gives it networking). CoreDNS and metrics-server run as normal pods, so they need nodes first, or they sit Degraded until they time out. `before_compute` on each entry decides which group it's in, and the node groups wait for the first group.
+
+**Pod Identity agent by default.**
+Why: it's how pods get AWS roles without stored keys (the Load Balancer Controller is the first user). It's AWS's current recommendation over IRSA and needs no OIDC provider per cluster.
+Trade-off: in a zero-egress VPC, pods only get credentials if the VPC has the `eks-auth` endpoint. `modules/vpc` includes it in its base list.
 
 **Bootstrap creator admin off, access granted explicitly.**
 Why: with bootstrap on, whoever runs the first `apply` silently becomes admin, which differs between a laptop and CI. If the declared admin is the same identity, the two entries collide (`ResourceInUseException`). Declaring access explicitly is predictable and auditable.
@@ -90,6 +102,7 @@ Why: in a cluster with no egress, SSM Session Manager is the only way into a nod
 | Node IAM | `<project_name>-<region>-eks-nodegroup-role` with `AmazonEKSWorkerNodePolicy`, `AmazonEKS_CNI_Policy`, `AmazonEC2ContainerRegistryReadOnly`, `AmazonSSMManagedInstanceCore` (shared by all node groups) |
 | Access | One access entry and policy association per `access_entries` entry |
 | Logs | CloudWatch log group encrypted with the KMS key, created before the cluster so retention applies |
+| Add-ons | One managed add-on per `cluster_addons` entry. Default: vpc-cni, kube-proxy and eks-pod-identity-agent before the nodes, coredns and metrics-server after |
 
 ## Usage
 
@@ -129,6 +142,16 @@ module "eks" {
   api_access_cidrs              = []   # e.g. a VPN client range
   public_access_cidrs           = []   # e.g. ["203.0.113.5/32"] for a solo setup
 
+  # Optional. Leave out for the 5 defaults. A map you pass replaces them, so list every add-on you want.
+  # cluster_addons = {
+  #   vpc-cni                = { before_compute = true }
+  #   kube-proxy             = { before_compute = true }
+  #   eks-pod-identity-agent = { before_compute = true }
+  #   coredns                = {}
+  #   metrics-server         = {}
+  #   kube-state-metrics     = {}
+  # }
+
   # Leave out to have the module create a key. Set to use your own.
   # kms_key_arn = "arn:aws:kms:<region>:<account-id>:key/<key-id>"
 }
@@ -162,6 +185,7 @@ Identity is the same in all three: `access_entries` maps the roles people sign i
 | `public_access_cidrs` | list(string) | `[]` | CIDRs allowed to the public API. Empty = no public endpoint. `0.0.0.0/0` rejected |
 | `kms_key_arn` | string | `null` | KMS key for secrets and the log group. `null` = the module creates one |
 | `kms_deletion_window_in_days` | number | `7` | Waiting period before a module-created key is deleted. 7 to 30 |
+| `cluster_addons` | map(object) | 5 add-ons (see Resources) | Add-on name => optional `version` (null = EKS default for the cluster version), `before_compute` (default false) and `configuration_values` (JSON). A map you pass replaces the defaults |
 | `nodes_ami_type` | string | `AL2023_x86_64_STANDARD` | AMI type for all node groups |
 | `auth_mode` | string | `API_AND_CONFIG_MAP` | Cluster authentication mode |
 | `retention_in_days` | number | `90` | Log retention (must be a value CloudWatch accepts) |
@@ -226,6 +250,9 @@ Identity is the same in all three: `access_entries` maps the roles people sign i
 | `rejects_open_public_cidr` | `0.0.0.0/0` in `public_access_cidrs` fails |
 | `rejects_single_subnet` | Fewer than 2 subnets fails |
 | `rejects_short_kms_deletion_window` | A deletion window under 7 days fails |
+| `default_addons_split_by_order` | vpc-cni, kube-proxy and the Pod Identity agent install before the nodes, coredns and metrics-server after |
+| `no_self_managed_addons` | EKS doesn't install its own unmanaged add-ons |
+| `custom_addons_replace_defaults` | A caller's `cluster_addons` replaces the defaults (it doesn't merge), and a pinned version reaches the add-on |
 
 ```
 cd modules/eks
@@ -242,7 +269,8 @@ Things a caller can't change without editing the module yet:
 - **Node groups share one AMI type, one node role and the same subnets.** Per-group AMI, subnets and labels can be added to the `node_groups` object later.
 - **The same `project_name` in the same region and account collides.** Give each environment its own `project_name`.
 - **No CA data or OIDC issuer outputs.** These are needed for the `helm`/`kubernetes` providers and for IRSA.
-- **No managed add-ons.** VPC CNI, CoreDNS and kube-proxy run at whatever versions EKS installs.
+- **`cluster_addons` replaces, it doesn't merge.** A caller who wants one extra add-on has to list all of them. A separate `additional_addons` input, like the VPC module's endpoints, would fix that.
+- **The VPC CNI uses the node role.** Moving it to its own Pod Identity role would take that permission off the nodes.
 - **No launch template options.** Node EBS volumes use the account's default encryption, not the module's key.
 - **No namespace-admin policy.** `admin` is cluster-wide only. `AmazonEKSAdminPolicy` could be added as a fourth option.
 - **Standard AWS partition only.** ARNs are written as `arn:aws:...`. GovCloud and China need partition-aware ARNs (`data "aws_partition"`).
@@ -250,9 +278,10 @@ Things a caller can't change without editing the module yet:
 
 ## Notes
 
-- **Images must come from ECR.** Public registry pulls fail with `ImagePullBackOff`. The EKS add-ons pull from AWS-managed ECR, so they work.
+- **Images must come from ECR.** Public registry pulls fail with `ImagePullBackOff`. The EKS add-ons pull from AWS-managed ECR, so they work. That includes metrics-server, which is a community add-on: EKS packages and scans it, and hosts its image in its own ECR.
+- **Endpoints this module relies on:** `eks-auth` for Pod Identity, and `elasticloadbalancing` if you install the Load Balancer Controller. The VPC module's base list has `eks-auth`, and `elasticloadbalancing` goes in its `additional_interface_endpoints`.
 - **The cluster SG allows all outbound**, so no egress rules are needed here.
 - **EKS can recreate the log group during destroy.** It writes a last batch of logs while shutting down, after Terraform has deleted the group. The next apply then fails with "log group already exists". The destroy workflow deletes it as a final step.
 - **A destroyed key waits before deletion.** After `destroy`, a module-created key is "Pending deletion" for `kms_deletion_window_in_days`, and can be restored until then. A new apply creates a new key, so there's no clash.
-- **AWS provider `>= 5.40, < 6.0`.** The floor is for access entries. The cap is there because v6 renames `data.aws_region.current.name` (used in the IAM role names and the key policy) to `.region`, and the module hasn't been tested on v6 yet.
+- **AWS provider `>= 5.57, < 6.0`.** The floor is for `bootstrap_self_managed_addons` (access entries need 5.40). The cap is there because v6 renames `data.aws_region.current.name` (used in the IAM role names and the key policy) to `.region`, and the module hasn't been tested on v6 yet.
 - **Trivy:** clean for this module. Secrets and log encryption (AWS-0039, AWS-0017) are covered by the KMS key, and with the public endpoint off, AWS-0040 and AWS-0041 don't fire.

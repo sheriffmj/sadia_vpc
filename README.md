@@ -6,8 +6,8 @@ Nothing in the private subnets can reach the internet. There's no NAT gateway an
 
 **At a glance**
 
-- **Network:** a 3-AZ VPC with zero egress, 9 interface endpoints and an S3 gateway endpoint
-- **Cluster:** EKS with a private-only API, managed node groups on AL2023, access granted explicitly through access entries, and Kubernetes secrets and control plane logs encrypted with KMS
+- **Network:** a 3-AZ VPC with zero egress, 11 interface endpoints and an S3 gateway endpoint
+- **Cluster:** EKS with a private-only API, managed node groups on AL2023, managed add-ons (including Pod Identity and metrics-server), access granted explicitly through access entries, and Kubernetes secrets and control plane logs encrypted with KMS
 - **Access:** engineers sign in with SSO (IAM Identity Center, MFA, no access keys) and reach the API through an SSM tunnel. No public endpoint, no IP allowlist, no SSH
 - **Code:** three reusable modules (`vpc`, `eks`, `ssm_access`), each with its own tests. Environments only hold values
 - **CI/CD:** GitHub Actions with OIDC and no stored keys. Every PR runs the module tests, a plan and a Trivy scan that blocks HIGH and CRITICAL findings, deploys wait for my approval, and `main` only changes through a PR with a passing plan
@@ -149,6 +149,10 @@ Why: the lock file pins the exact provider build, so every machine and CI run ge
 - Made Trivy blocking. It's now the template's default (`trivy_exit_code: "1"`), so a HIGH or CRITICAL finding fails the PR
 - Built a reusable apply workflow (`reusable-terraform-apply.yml`): it plans to a file and applies that exact file, runs in the environment the caller names, has a per-environment concurrency group, and can do a destroy with log group cleanup. `deploy.yml` and `destroy.yml` are now short callers
 - Renamed the plan template from `terraform-ci.yml` to `reusable-terraform-plan.yml`, so templates and callers are easy to tell apart (GitHub doesn't allow subfolders in `.github/workflows`). The rename breaks callers' `uses:` paths, so the release with both templates is `ci-v2.0.0`
+- Deployed and destroyed through the new templates, and checked KMS on the live cluster: secrets encryption on, and the log group using the module's key. Released `ci-v2.0.0`
+- Added managed EKS add-ons (vpc-cni, kube-proxy, Pod Identity agent, CoreDNS, metrics-server) and turned off EKS's own unmanaged copies, so every add-on and version is in code. Networking add-ons install before the nodes, the rest after. Raised the EKS module's provider floor to 5.57 for this
+- Added the `eks-auth` endpoint to the VPC's base list, and an `additional_interface_endpoints` input that adds to the base instead of replacing it, so a team adding one endpoint can't drop the ones nodes need. Dev adds `elasticloadbalancing`
+- Tagged the private subnets for internal load balancers only, ready for the Load Balancer Controller. Module tests are now 17 (EKS), 9 (VPC) and 3 (SSM access)
 
 ## Run it
 
@@ -161,7 +165,7 @@ terraform init && terraform plan && terraform apply
 
 To use kubectl, open an SSM tunnel to the private API and point kubeconfig at it. The steps are in `modules/ssm_access/README.md`.
 
-Destroy when done. The stack is about $0.96/hr: 3 × m5.xlarge (about $0.58), 27 endpoint ENIs (about $0.27), the control plane ($0.10) and the SSM host (about $0.01). The KMS key adds about $1/month, billed hourly, so a few cents per test.
+Destroy when done. The stack is about $1.02/hr: 3 × m5.xlarge (about $0.58), 33 endpoint ENIs (about $0.33), the control plane ($0.10) and the SSM host (about $0.01). The KMS key adds about $1/month, billed hourly, so a few cents per test.
 
 ## CI/CD
 
@@ -283,7 +287,7 @@ The infrastructure is up. Next is making the cluster something you'd actually ru
 - ECR image scanning on push
 
 **Observability**
-- metrics-server (needed by HPA and `kubectl top`)
+- ~~metrics-server (needed by HPA and `kubectl top`)~~ done, as a managed add-on
 - Prometheus + Grafana, or Amazon Managed Prometheus / Grafana
 - Fluent Bit or Container Insights to CloudWatch
 - Endpoints: `monitoring`, and `aps-workspaces` if using AMP
@@ -295,8 +299,7 @@ The infrastructure is up. Next is making the cluster something you'd actually ru
 
 **Load balancing**
 - AWS Load Balancer Controller for ALB/NLB from Ingress and Service
-- Subnet tags `kubernetes.io/role/elb` and `kubernetes.io/role/internal-elb`
-- Endpoint: `elasticloadbalancing`
+- ~~Endpoint `elasticloadbalancing` and internal subnet tags~~ done
 - The controller creates and manages its own security groups for each load balancer
 
 **Securing CI/CD**
@@ -323,5 +326,6 @@ The infrastructure is up. Next is making the cluster something you'd actually ru
 - ~~KMS encryption for secrets and the log group~~ done
 - A long-lived KMS key in its own stack, passed to dev with `kms_key_arn` and looked up by alias, so destroying dev never touches the key
 - VPC flow logs in the VPC module, optional and on by default (Trivy AWS-0178)
-- EKS Pod Identity or IRSA for workload AWS access (Pod Identity needs the `eks-auth` endpoint)
+- ~~EKS Pod Identity for workload AWS access~~ agent and `eks-auth` endpoint done. Next: a role per workload, starting with the Load Balancer Controller
+- A separate `additional_addons` input for the EKS module, like the VPC's endpoints, so adding one add-on doesn't mean listing all of them
 - Network policies, Pod Security Standards, PDBs and topology spread constraints

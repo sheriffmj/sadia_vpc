@@ -9,8 +9,8 @@ Built to host EKS, but any workload in the private subnets can use it by bringin
 - No provider or backend config. Region, tags and state come from the caller. The region is read from the caller's provider (`data "aws_region"`), so there's no region input to get wrong.
 - Nothing hardcoded. Subnet CIDRs are computed from `vpc_cidr` with fixed offsets, so 1 to 5 AZs work without code changes, and adding an AZ never moves existing subnets.
 - AZs to skip are an input (`excluded_az_ids`), set by the caller for their region.
-- It doesn't know about EKS or any other workload. It creates security groups only for what it owns (the endpoints). Each workload brings its own security group and plugs into the endpoints through `endpoint_client_security_group_ids`.
-- The endpoint list is an input.
+- Its code doesn't reference EKS or any other workload. It creates security groups only for what it owns (the endpoints). Each workload brings its own security group and plugs into the endpoints through `endpoint_client_security_group_ids`. The default endpoint list is sized for a private EKS cluster, though.
+- Extra endpoints and subnet tags are inputs, added on top of the defaults.
 - Tested on its own, with a mocked provider, so the tests travel with the module (see Testing).
 
 ## Design decisions
@@ -51,8 +51,12 @@ Why: `for_each` needs its keys known at plan time. With static keys (`my_app = s
 **The module doesn't add egress rules to SGs it doesn't own.**
 Why: a module silently changing someone else's SG is surprising and hard to debug. It exports `endpoints_sg_id` and `s3_prefix_list_id` so callers write their own egress rules.
 
-**The endpoint list is an input.**
-Why: add-ons need different endpoints (load balancer controller, autoscaler, Karpenter). Callers add them without editing the module.
+**A base endpoint list, plus extras.**
+Why: the base (`interface_endpoints_services`) is the minimum for a private EKS cluster with the EKS module's defaults, including `eks-auth` for Pod Identity. Optional add-ons need more (`elasticloadbalancing` for the Load Balancer Controller, `autoscaling` for an autoscaler, `sqs` and `pricing` for Karpenter), and callers list those in `additional_interface_endpoints`. The two are merged, so adding one can never drop a base endpoint and break node bootstrap. A list input replaces its default, so one combined list would have made every caller copy all ten.
+Trade-off: a caller can still override the base on purpose. Each extra endpoint costs about $0.03/hr across 3 AZs, so extras stay opt-in.
+
+**Subnet tags are an input.**
+Why: the Load Balancer Controller finds subnets by tag. Dev tags only the private subnets with `kubernetes.io/role/internal-elb`, so load balancers can only be internal. The public subnets stay untagged, so an internet-facing one finds no subnets and fails. The same input will carry Karpenter's discovery tags later.
 
 **`endpoints_sg_id` waits for the endpoints.**
 Why: anything that uses the endpoints SG needs the endpoints to exist (EKS nodes can't join without them). The output has a `depends_on` on the endpoints, so every consumer waits automatically, and callers don't need a module-level `depends_on`. That matters because a module-level `depends_on` delays every data source in the consuming module, which can make IAM role names unknown at plan and show them as replaced.
@@ -65,14 +69,14 @@ Why: the EKS module adds its own rule to the same SG with this resource type. Th
 | Area | What gets created |
 |---|---|
 | VPC | VPC with DNS support and DNS hostnames on (needed for endpoint private DNS) |
-| Subnets | One public (/24), one private (/20) and one DB (/24) subnet per AZ |
+| Subnets | One public (/24), one private (/20) and one DB (/24) subnet per AZ. Private subnets also get `private_subnet_tags` |
 | Public routing | Internet gateway, public route table with `0.0.0.0/0` → IGW. Reserved for load balancers |
 | Private routing | Private route table with **no internet route**, only the S3 gateway route |
 | DB | One route table per DB subnet (no routes), DB subnet group. No database or DB security group yet |
 | Endpoints | Interface endpoints in every private subnet with private DNS, plus an S3 gateway endpoint |
 | Security groups | `endpoints_sg` (closed by default), and the VPC's default security group locked to no rules |
 
-Default interface endpoints: `ssm`, `ec2messages`, `ssmmessages`, `ec2`, `eks`, `ecr.api`, `ecr.dkr`, `sts`, `logs`.
+Default interface endpoints: `ssm`, `ec2messages`, `ssmmessages`, `ec2`, `eks`, `eks-auth`, `ecr.api`, `ecr.dkr`, `sts`, `logs`. Anything in `additional_interface_endpoints` is added to these.
 
 ## Subnet layout
 
@@ -123,6 +127,12 @@ module "vpc" {
   availability_zone_count = 3
   excluded_az_ids         = ["use1-az3"]
   vpc_cidr                = "10.0.0.0/16"
+
+  # Optional: extras on top of the base endpoints, and tags for internal load balancers
+  additional_interface_endpoints = ["elasticloadbalancing"]
+  private_subnet_tags = {
+    "kubernetes.io/role/internal-elb" = "1"
+  }
 }
 ```
 
@@ -134,7 +144,9 @@ module "vpc" {
 | `availability_zone_count` | number | required | Number of AZs to spread across (1–5) |
 | `excluded_az_ids` | list(string) | `[]` | AZ IDs to skip, for example `["use1-az3"]` |
 | `vpc_cidr` | string | required | VPC CIDR block (a /16) |
-| `interface_endpoints_services` | list(string) | 9 services above | Service names after `com.amazonaws.<region>.` |
+| `interface_endpoints_services` | list(string) | 10 services above | Base endpoints. Service names after `com.amazonaws.<region>.` |
+| `additional_interface_endpoints` | list(string) | `[]` | Extra endpoints added to the base list |
+| `private_subnet_tags` | map(string) | `{}` | Extra tags on every private subnet, e.g. `kubernetes.io/role/internal-elb` |
 | `endpoint_client_security_group_ids` | map(string) | `{}` | Client name => SG ID allowed 443 to the endpoints |
 
 ## Outputs
@@ -193,6 +205,9 @@ Don't pass the EKS cluster SG here. The EKS module adds its own rule, and passin
 | `internet_route_only_on_public_route_table` | Only the public route table has `0.0.0.0/0` |
 | `rejects_more_than_five_azs` | 6 AZs fails validation |
 | `rejects_vpc_cidr_that_is_not_a_16` | `10.0.0.0/20` fails validation |
+| `default_endpoints_are_the_eks_base` | With no extras, exactly the 10 base endpoints |
+| `additional_endpoints_add_to_base` | Extras add to the base, and a duplicate doesn't create a second endpoint |
+| `private_subnet_tags_applied` | Every private subnet gets the tags and keeps `Name`, and public subnets stay untagged |
 
 The expected CIDRs are worked out by hand from the subnet layout, not copied from the module's output, so a broken offset fails the test.
 
@@ -211,9 +226,8 @@ Next: a second run with a different CIDR (like `172.16.0.0/16`) to prove nothing
 ## Notes
 
 - **No internet from private subnets.** Images have to come from ECR, and third-party APIs aren't reachable.
-- **Cost scales with AZs.** Each interface endpoint has an ENI per AZ: 9 services × 3 AZs = 27 ENIs billed hourly.
+- **Cost scales with AZs.** Each interface endpoint has an ENI per AZ: 10 services × 3 AZs = 30 ENIs billed hourly (33 in dev, with `elasticloadbalancing`).
 - **Some endpoints and instance types aren't available in every AZ.** If something fails with an AZ error, check the AZ first, and add it to `excluded_az_ids` if needed.
-- **Add endpoints as add-ons need them.** `elasticloadbalancing` for the Load Balancer Controller, `autoscaling` for an autoscaler, `sqs` and `pricing` for Karpenter.
 - `map_public_ip_on_launch = false` on public subnets.
 - **No VPC flow logs yet.** Trivy flags it (AWS-0178, MEDIUM). It's planned as an option, on by default, sending to S3 (the cheapest destination).
 - **AWS provider `>= 5.40, < 6.0`.** v6 renames `data.aws_region.current.name` to `.region` and may change other things. The cap keeps the tests and environments on the same major version until the module is tested on v6.

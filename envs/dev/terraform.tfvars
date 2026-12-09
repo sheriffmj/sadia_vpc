@@ -18,6 +18,10 @@ node_groups = {
     instance_type = "m5.xlarge"
   }
 }
+additional_interface_endpoints = ["elasticloadbalancing"] # AWS Load Balancer Controller
+private_subnet_tags = {
+  "kubernetes.io/role/internal-elb" = "1" # internal load balancers only
+}
 retention_in_days         = 90
 enabled_cluster_log_types = ["api", "audit", "authenticator", "controllerManager", "scheduler"]
 nodes_ami_type            = "AL2023_x86_64_STANDARD"

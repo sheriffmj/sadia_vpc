@@ -72,3 +72,13 @@ variable "excluded_az_ids" {
   type        = list(string)
   default     = []
 }
+
+variable "additional_interface_endpoints" {
+  description = "Extra interface endpoints on top of the VPC module's base list"
+  type        = list(string)
+}
+
+variable "private_subnet_tags" {
+  description = "Extra tags for the private subnets, e.g. for internal load balancers"
+  type        = map(string)
+}
