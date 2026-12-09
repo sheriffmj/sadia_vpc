@@ -1,6 +1,6 @@
 # envs/dev
 
-The dev root module. Run `terraform` from here.
+The dev root module. Run `terraform` from here. It deploys into the organization's `dev` account, with its state in a bucket in that account.
 
 This folder only holds values and wiring. All the logic is in the modules, so changing dev means changing `terraform.tfvars`.
 
@@ -101,19 +101,21 @@ private_subnet_tags = {
 ## Connect
 
 ```
-aws sso login --profile sadia-admin
-export AWS_PROFILE=sadia-admin
+aws sso login --profile <your-admin-profile>
+export AWS_PROFILE=<your-admin-profile>
 terraform output ssm_access_instance_id
 terraform output eks_cluster_endpoint
 ```
+
+`<your-admin-profile>` is an AWS CLI profile for your SSO admin role in the account the stack runs in (for sadia, the `dev` account). Create one with `aws configure sso --profile <name>`.
 
 Then start the tunnel and set up kubeconfig as described in `modules/ssm_access/README.md`.
 
 ## Gotchas
 
 - **`access` all off means no kubectl.** Terraform warns, but still applies.
-- **SSO sessions expire.** If Terraform says "No valid credential sources found" or "refresh cached SSO token failed", run `aws sso login --profile sadia-admin`.
-- **A terminal without `AWS_PROFILE` uses the default credentials.** CloudTrail showed a plan quietly running on an old IAM user's key that way. `export AWS_PROFILE=sadia-admin` is in my `.bashrc` now.
+- **SSO sessions expire.** If Terraform says "No valid credential sources found" or "refresh cached SSO token failed", run `aws sso login --profile <your-admin-profile>`.
+- **A terminal without `AWS_PROFILE` uses the default credentials.** CloudTrail showed a plan quietly running on an old IAM user's key that way. Setting `AWS_PROFILE` in your shell profile prevents it.
 - `desired_size` is ignored after the first apply. Changing a group's `instance_type`, or renaming its key (`main`), replaces that node group.
 - To add a node group, add another entry under `node_groups`. No module change needed.
 - `availability_zone_count` can't go above 5 here: us-east-1 has 6 AZs, and `use1-az3` is excluded.

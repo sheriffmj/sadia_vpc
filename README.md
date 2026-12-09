@@ -153,15 +153,20 @@ Why: the lock file pins the exact provider build, so every machine and CI run ge
 - Added managed EKS add-ons (vpc-cni, kube-proxy, Pod Identity agent, CoreDNS, metrics-server) and turned off EKS's own unmanaged copies, so every add-on and version is in code. Networking add-ons install before the nodes, the rest after. Raised the EKS module's provider floor to 5.57 for this
 - Added the `eks-auth` endpoint to the VPC's base list, and an `additional_interface_endpoints` input that adds to the base instead of replacing it, so a team adding one endpoint can't drop the ones nodes need. Dev adds `elasticloadbalancing`
 - Tagged the private subnets for internal load balancers only, ready for the Load Balancer Controller. Module tests are now 17 (EKS), 9 (VPC) and 3 (SSM access)
+- Moved sadia out of the management account into the organization's `dev` account. The management account should only run the organization (billing, SSO, SCPs), and SCPs don't apply to it, so workloads there have no guardrails. Since the stack was destroyed, nothing had to migrate: I confirmed the old state was empty, created a versioned, encrypted, private state bucket in dev, and initialised fresh. Recreated the GitHub OIDC provider and both CI roles in dev with the same exact trust policies, pointed the lock policy at the new bucket, and updated the two role secrets
+- The dev account's vCPU quota was 5, the default for a new account, against 14 for the normal 3 nodes plus the SSM host. Quotas are per account, so I requested an increase before deploying
+- Renamed my SSO profiles by account and role (`mgmt-admin`, `dev-admin`, `dev-readonly`), so every command shows where it runs. Found that `aws configure sso` writes to whatever `AWS_PROFILE` is set to instead of asking for a name, which overwrote a profile twice; `--profile <name>` fixed it
 
 ## Run it
 
 ```
-aws sso login --profile sadia-admin
-export AWS_PROFILE=sadia-admin
+aws sso login --profile <your-admin-profile>
+export AWS_PROFILE=<your-admin-profile>
 cd envs/dev
 terraform init && terraform plan && terraform apply
 ```
+
+`<your-admin-profile>` is an AWS CLI profile for your SSO admin role in the account the stack runs in (for sadia, the `dev` account). Create one with `aws configure sso --profile <name>`.
 
 To use kubectl, open an SSM tunnel to the private API and point kubeconfig at it. The steps are in `modules/ssm_access/README.md`.
 
@@ -309,7 +314,8 @@ The infrastructure is up. Next is making the cluster something you'd actually ru
 - ~~Private API with SSO and SSM access, no public endpoint~~ done
 - ~~Keep the account ID out of CI logs (role ARNs as secrets, account ID masked)~~ done
 - Deactivate, then delete, the old IAM user's access key
-- Move sadia out of the management account into the `dev` account (the organization already has dev, prod, log archive, security tooling and shared services accounts)
+- ~~Move sadia out of the management account into the `dev` account~~ done
+- Delete the old CI roles, OIDC provider and state key from the management account, once dev has deployed
 - ~~Separate plan and apply roles, OIDC trust scoped to exact subjects~~ done
 - ~~Concurrency guard on deploy and destroy~~ done
 - Scope the apply role's permissions down from admin
