@@ -1,7 +1,8 @@
 resource "aws_eks_cluster" "eks_cluster" {
-  name     = "${var.project_name}-eks-cluster"
-  role_arn = aws_iam_role.eks_cluster.arn
-  version  = var.kubernetes_version
+  name                          = "${var.project_name}-eks-cluster"
+  role_arn                      = aws_iam_role.eks_cluster.arn
+  version                       = var.kubernetes_version
+  bootstrap_self_managed_addons = false
 
   access_config {
     authentication_mode                         = var.auth_mode
@@ -64,6 +65,7 @@ resource "aws_eks_node_group" "eks_node_group" {
     aws_iam_role_policy_attachment.eks_nodegroup_ecr_attach,
     aws_iam_role_policy_attachment.eks_nodegroup_ssm_attach,
     aws_vpc_security_group_ingress_rule.endpoints_from_cluster,
+    aws_eks_addon.before_compute,
   ]
 
 }

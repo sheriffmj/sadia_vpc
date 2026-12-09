@@ -233,3 +233,58 @@ run "rejects_short_kms_deletion_window" {
 
   expect_failures = [var.kms_deletion_window_in_days]
 }
+
+run "default_addons_split_by_order" {
+  command = plan
+
+  assert {
+    condition = (
+      length(aws_eks_addon.before_compute) == 3 &&
+      contains(keys(aws_eks_addon.before_compute), "vpc-cni") &&
+      contains(keys(aws_eks_addon.before_compute), "kube-proxy") &&
+      contains(keys(aws_eks_addon.before_compute), "eks-pod-identity-agent")
+    )
+    error_message = "vpc-cni, kube-proxy and eks-pod-identity-agent must be installed before the node groups."
+  }
+
+  assert {
+    condition = (
+      length(aws_eks_addon.after_compute) == 2 &&
+      contains(keys(aws_eks_addon.after_compute), "coredns") &&
+      contains(keys(aws_eks_addon.after_compute), "metrics-server")
+    )
+    error_message = "coredns and metrics-server must be installed after the node groups."
+  }
+}
+
+run "no_self_managed_addons" {
+  command = plan
+
+  assert {
+    condition     = aws_eks_cluster.eks_cluster.bootstrap_self_managed_addons == false
+    error_message = "EKS must not install unmanaged add-ons. Every add-on comes from cluster_addons."
+  }
+}
+
+run "custom_addons_replace_defaults" {
+  command = plan
+
+  variables {
+    cluster_addons = {
+      vpc-cni = {
+        before_compute = true
+        version        = "v1.19.0-eksbuild.1"
+      }
+    }
+  }
+
+  assert {
+    condition     = length(aws_eks_addon.before_compute) == 1 && length(aws_eks_addon.after_compute) == 0
+    error_message = "A caller's cluster_addons map must replace the defaults, not merge with them."
+  }
+
+  assert {
+    condition     = aws_eks_addon.before_compute["vpc-cni"].addon_version == "v1.19.0-eksbuild.1"
+    error_message = "A pinned version must be passed to the add-on."
+  }
+}

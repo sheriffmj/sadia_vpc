@@ -1,5 +1,5 @@
 resource "aws_vpc_endpoint" "interface" {
-  for_each            = toset(var.interface_endpoints_services)
+  for_each            = toset(concat(var.interface_endpoints_services, var.additional_interface_endpoints))
   vpc_id              = aws_vpc.main.id
   service_name        = "com.amazonaws.${data.aws_region.current.name}.${each.key}"
   vpc_endpoint_type   = "Interface"

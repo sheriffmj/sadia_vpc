@@ -2,8 +2,10 @@ module "vpc" {
   project_name = var.project_name
   source       = "../../modules/vpc"
 
-  availability_zone_count = var.availability_zone_count
-  vpc_cidr                = var.vpc_cidr
+  availability_zone_count        = var.availability_zone_count
+  vpc_cidr                       = var.vpc_cidr
+  additional_interface_endpoints = var.additional_interface_endpoints
+  private_subnet_tags            = var.private_subnet_tags
   endpoint_client_security_group_ids = var.access.ssm_host ? {
     ssm_access = module.ssm_access[0].security_group_id
   } : {}

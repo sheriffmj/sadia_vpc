@@ -33,21 +33,27 @@ variable "vpc_cidr" {
 }
 
 variable "interface_endpoints_services" {
-  description = "The list of interface services endpoints names"
+  description = "Base interface endpoints: the minimum for a private EKS cluster. Service names after com.amazonaws.<region>."
   type        = list(string)
   default = [
-    "ssm",
-    "ec2messages",
-    "ssmmessages",
-    "ec2",
-    "eks",
-    "ecr.api",
-    "ecr.dkr",
-    "sts",
-    "logs"
+    "ssm",         # SSM Session Manager: the access host and node access
+    "ssmmessages", # SSM sessions (shell and port forwarding)
+    "ec2messages", # SSM agent messages
+    "ec2",         # node bootstrap and VPC CNI (ENIs and IPs)
+    "eks",         # nodes join the cluster
+    "eks-auth",    # Pod Identity: pods get AWS credentials
+    "sts",         # IAM role credentials
+    "ecr.api",     # image pulls: auth and manifests
+    "ecr.dkr",     # image pulls: registry (layers come through the S3 gateway)
+    "logs",        # control plane and node logs to CloudWatch
   ]
 }
 
+variable "additional_interface_endpoints" {
+  description = "Extra interface endpoints added to interface_endpoints_services, e.g. elasticloadbalancing for the Load Balancer Controller"
+  type        = list(string)
+  default     = []
+}
 variable "endpoint_client_security_group_ids" {
   description = "A map of client security group IDs for self-managed SGs that need access to the VPC interface endpoints"
   type        = map(string)
@@ -58,5 +64,11 @@ variable "excluded_az_ids" {
   description = "A list of availability zone IDs to exclude from the VPC"
   type        = list(string)
   default     = []
+}
+
+variable "private_subnet_tags" {
+  description = "Extra tags for the private subnets, e.g. kubernetes.io/role/internal-elb for internal load balancers"
+  type        = map(string)
+  default     = {}
 }
 

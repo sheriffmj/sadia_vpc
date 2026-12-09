@@ -126,3 +126,19 @@ variable "kms_deletion_window_in_days" {
     error_message = "kms_deletion_window_in_days must be between 7 and 30."
   }
 }
+
+variable "cluster_addons" {
+  description = "EKS managed add-ons. Key = add-on name. version null = EKS's default for the cluster's Kubernetes version. before_compute = installed before the node groups"
+  type = map(object({
+    version              = optional(string)
+    before_compute       = optional(bool, false)
+    configuration_values = optional(string)
+  }))
+  default = {
+    vpc-cni                = { before_compute = true }
+    kube-proxy             = { before_compute = true }
+    eks-pod-identity-agent = { before_compute = true }
+    coredns                = {}
+    metrics-server         = {}
+  }
+}

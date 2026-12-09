@@ -41,6 +41,12 @@ Why: Identity Center names its roles `AWSReservedSSO_<permission set>_<random su
 Why: dev doesn't pass `kms_key_arn`, so the module creates a key with rotation on, and secrets and control plane logs use it. Dev is destroyed after each test, so each deploy makes a new key and each destroy schedules it for deletion after 7 days. That costs cents, and there's no cluster to replace when the key changes.
 Trade-off: in a company, a long-lived key owned by a platform or security team would be passed in instead, so destroying an environment never touches the key. That's on the TODO list, and the module already supports it (tested).
 
+**Load balancers are internal only.**
+Why: dev adds `elasticloadbalancing` on top of the VPC's base endpoints, for the Load Balancer Controller, and tags only the private subnets with `kubernetes.io/role/internal-elb`. The public subnets aren't tagged, so an internet-facing load balancer finds no subnets and fails. Nothing in dev can be exposed to the internet by accident.
+
+**The EKS module's default add-ons.**
+Why: dev doesn't set `cluster_addons`, so it gets vpc-cni, kube-proxy, the Pod Identity agent, CoreDNS and metrics-server, all managed by EKS and Terraform.
+
 **PlatformAdmin gets `admin`, ReadOnly gets `view`.**
 Why: read-only by default, with admin only when needed.
 
@@ -83,6 +89,12 @@ access = {
   ssm_host      = true
   private_cidrs = []
   public_cidrs  = []
+}
+
+additional_interface_endpoints = ["elasticloadbalancing"] # AWS Load Balancer Controller
+
+private_subnet_tags = {
+  "kubernetes.io/role/internal-elb" = "1" # internal load balancers only
 }
 ```
 
