@@ -1,0 +1,196 @@
+name: "Reusable: app build"
+
+# Builds, tests, scans and pushes a container image.
+# Callers grant permissions: contents: read, plus packages: write (ghcr) or id-token: write (ecr).
+on:
+  workflow_call:
+    inputs:
+      registry:
+        description: "Where to push: ghcr (default), ecr, or other (Docker Hub, Artifactory, Harbor)"
+        type: string
+        default: "ghcr"
+      registry_host:
+        description: "Registry host for registry: other, e.g. docker.io"
+        type: string
+        default: ""
+      aws_region:
+        description: "AWS region for registry: ecr"
+        type: string
+        default: ""
+      image_name:
+        description: "Image name. ghcr: under ghcr.io/<owner>/. ecr: the repository name. other: the path under the host, e.g. myuser/app. Empty = the repo name"
+        type: string
+        default: ""
+      context:
+        description: "Docker build context, relative to the repo root"
+        type: string
+        default: "."
+      dockerfile:
+        description: "Path to the Dockerfile, relative to the repo root"
+        type: string
+        default: "Dockerfile"
+      lint_command:
+        description: "Command that lints the code. Empty = skip"
+        type: string
+        default: ""
+      test_command:
+        description: "Command that runs the unit tests. Empty = skip"
+        type: string
+        default: ""
+      push:
+        description: "Push the image after a passing scan. PRs never push"
+        type: boolean
+        default: true
+      cache:
+        description: "Use a registry layer cache"
+        type: boolean
+        default: true
+      cache_ref:
+        description: "Where the layer cache lives. Empty = <image>:buildcache. Needs a mutable tag, so set a separate repo for ECR repos with immutable tags"
+        type: string
+        default: ""
+      trivy_severity:
+        description: "Trivy severities to check. Findings at these levels fail the job when trivy_exit_code is 1"
+        type: string
+        default: "HIGH,CRITICAL"
+      trivy_exit_code:
+        description: "1 = fail the job on findings (default), 0 = report only"
+        type: string
+        default: "1"
+    secrets:
+      aws_role_arn:
+        description: "registry: ecr. Role allowed to push to the repository"
+        required: false
+      registry_username:
+        description: "registry: other"
+        required: false
+      registry_password:
+        description: "registry: other. A token, not an account password"
+        required: false
+    outputs:
+      image:
+        description: "The image built, tagged with the commit SHA"
+        value: ${{ jobs.build.outputs.image }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.names.outputs.image }}
+    env:
+      REGISTRY: ${{ inputs.registry }}
+      SHOULD_PUSH: ${{ inputs.push && github.event_name != 'pull_request' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Check inputs
+        env:
+          HOST: ${{ inputs.registry_host }}
+          AWS_REGION_IN: ${{ inputs.aws_region }}
+          HAS_ROLE: ${{ secrets.aws_role_arn != '' }}
+          HAS_LOGIN: ${{ secrets.registry_username != '' && secrets.registry_password != '' }}
+        run: |
+          case "$REGISTRY" in
+            ghcr) ;;
+            ecr)
+              [ -n "$AWS_REGION_IN" ] || { echo "::error::registry: ecr needs aws_region"; exit 1; }
+              [ "$HAS_ROLE" = "true" ] || { echo "::error::registry: ecr needs the aws_role_arn secret"; exit 1; } ;;
+            other)
+              [ -n "$HOST" ] || { echo "::error::registry: other needs registry_host"; exit 1; }
+              [ "$HAS_LOGIN" = "true" ] || { echo "::error::registry: other needs registry_username and registry_password"; exit 1; } ;;
+            *) echo "::error::registry must be ghcr, ecr or other"; exit 1 ;;
+          esac
+
+      - name: Lint
+        if: inputs.lint_command != ''
+        env:
+          CMD: ${{ inputs.lint_command }}
+        run: bash -c "$CMD"
+
+      - name: Unit tests
+        if: inputs.test_command != ''
+        env:
+          CMD: ${{ inputs.test_command }}
+        run: bash -c "$CMD"
+
+      - name: Configure AWS credentials
+        if: inputs.registry == 'ecr'
+        uses: aws-actions/configure-aws-credentials@ececac1a45f3b08a01d2dd070d28d111c5fe6722 # v4.1.0
+        with:
+          role-to-assume: ${{ secrets.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Work out names and log in
+        id: names
+        env:
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          IMAGE_NAME: ${{ inputs.image_name }}
+          HOST_IN: ${{ inputs.registry_host }}
+          AWS_REGION_IN: ${{ inputs.aws_region }}
+          CACHE_REF: ${{ inputs.cache_ref }}
+          SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          REG_USER: ${{ secrets.registry_username }}
+          REG_PASS: ${{ secrets.registry_password }}
+        run: |
+          name="${IMAGE_NAME:-$REPO}"
+          case "$REGISTRY" in
+            ghcr)
+              base="ghcr.io/${OWNER,,}/${name,,}"
+              echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin ;;
+            ecr)
+              account=$(aws sts get-caller-identity --query Account --output text)
+              echo "::add-mask::$account"
+              host="${account}.dkr.ecr.${AWS_REGION_IN}.amazonaws.com"
+              base="${host}/${name}"
+              aws ecr get-login-password --region "$AWS_REGION_IN" | docker login "$host" -u AWS --password-stdin ;;
+            other)
+              base="${HOST_IN}/${name}"
+              echo "$REG_PASS" | docker login "$HOST_IN" -u "$REG_USER" --password-stdin ;;
+          esac
+          echo "image=${base}:${SHA}" >> "$GITHUB_OUTPUT"
+          echo "cache=${CACHE_REF:-${base}:buildcache}" >> "$GITHUB_OUTPUT"
+
+      - name: Build image
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+          CACHE: ${{ steps.names.outputs.cache }}
+          USE_CACHE: ${{ inputs.cache }}
+          CONTEXT: ${{ inputs.context }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          docker buildx create --use --driver docker-container >/dev/null
+          cache_args=()
+          if [ "$USE_CACHE" = "true" ]; then
+            cache_args+=(--cache-from "type=registry,ref=${CACHE}")
+            if [ "$SHOULD_PUSH" = "true" ]; then
+              cache_args+=(--cache-to "type=registry,ref=${CACHE},mode=max,image-manifest=true,oci-mediatypes=true")
+            fi
+          fi
+          docker buildx build \
+            --file "$DOCKERFILE" \
+            "${cache_args[@]}" \
+            --label "org.opencontainers.image.source=${SOURCE}" \
+            --tag "$IMAGE" \
+            --load \
+            "$CONTEXT"
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.names.outputs.image }}
+          severity: ${{ inputs.trivy_severity }}
+          exit-code: ${{ inputs.trivy_exit_code }}
+          ignore-unfixed: true
+          hide-progress: true
+
+      - name: Push image
+        if: env.SHOULD_PUSH == 'true'
+        env:
+          IMAGE: ${{ steps.names.outputs.image }}
+        run: docker push "$IMAGE"
