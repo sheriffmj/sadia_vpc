@@ -11,7 +11,8 @@ Nothing in the private subnets can reach the internet. There's no NAT gateway an
 - **Access:** engineers sign in with SSO (IAM Identity Center, MFA, no access keys) and reach the API through an SSM tunnel. No public endpoint, no IP allowlist, no SSH
 - **Code:** three reusable modules (`vpc`, `eks`, `ssm_access`), each with its own tests. Environments only hold values
 - **CI/CD:** GitHub Actions with OIDC and no stored keys. Every PR runs the module tests, a plan and a Trivy scan that blocks HIGH and CRITICAL findings, deploys wait for my approval, and `main` only changes through a PR with a passing plan
-- **Status:** the infrastructure, access model and pipeline are done, and plan and apply are reusable, versioned workflows (`ci-v2.0.0`). Next is getting images in through ECR, then a sample app with monitoring
+- **App delivery:** a reusable app build template (lint, tests, cached image build, Trivy image scan, push only after a passing scan), proven on a three-language sample app
+- **Status:** the infrastructure, access model and pipeline are done. Plan and apply are reusable, versioned workflows (`ci-v2.0.0`), and the app build template is `ci-v2.1.0`. Next is pipeline metrics, then getting images in through ECR
 
 ![Architecture](docs/architecture.svg)
 
@@ -19,7 +20,7 @@ Nothing in the private subnets can reach the internet. There's no NAT gateway an
 
 ```
 sadia/
-├── .github/workflows/  # callers (plan, deploy, destroy) and reusable templates (reusable-*)
+├── .github/workflows/  # callers (plan, deploy, destroy) and reusable templates (reusable-*: Terraform plan and apply, app build)
 ├── docs/               # architecture diagram (SVG)
 ├── envs/dev/           # backend, provider, tfvars, module calls, SSO lookups
 ├── modules/
@@ -156,6 +157,10 @@ Why: the lock file pins the exact provider build, so every machine and CI run ge
 - Moved sadia out of the management account into the organization's `dev` account. The management account should only run the organization (billing, SSO, SCPs), and SCPs don't apply to it, so workloads there have no guardrails. Since the stack was destroyed, nothing had to migrate: I confirmed the old state was empty, created a versioned, encrypted, private state bucket in dev, and initialised fresh. Recreated the GitHub OIDC provider and both CI roles in dev with the same exact trust policies, pointed the lock policy at the new bucket, and updated the two role secrets
 - The dev account's vCPU quota was 5, the default for a new account, against 14 for the normal 3 nodes plus the SSM host. Quotas are per account, so I requested an increase before deploying
 - Renamed my SSO profiles by account and role (`mgmt-admin`, `dev-admin`, `dev-readonly`), so every command shows where it runs. Found that `aws configure sso` writes to whatever `AWS_PROFILE` is set to instead of asking for a name, which overwrote a profile twice; `--profile <name>` fixed it
+- Deleted the old CI roles, OIDC provider and state objects from the management account, after dev had deployed
+- Built a reusable app build template (`reusable-app-build.yml`): lint, unit tests, a BuildKit build with a registry cache, a Trivy image scan, and a push only after the scan passes, never from PRs. Teams pick GHCR, ECR (OIDC) or another registry
+- Tested it on [a fork of Docker's voting app](https://github.com/sheriffmj/example-voting-app) (Python, Node and .NET). The scan gate blocked all 3 images on the first run. I fixed the causes: unpatched base images, end-of-life Node 18 and .NET 7, old dependencies, and npm and setuptools left in runtime images. All 3 then passed, and the app still worked end to end
+- Measured the registry cache: the Build image step went from 32–38s cold to 10–15s fully cached, per image
 
 ## Run it
 
@@ -184,12 +189,13 @@ All three use OIDC, so there are no AWS keys in GitHub. Plan assumes a read-only
 
 ## Reusable CI (golden path)
 
-Two reusable workflows (`on: workflow_call`). Any repo or environment can run the same pipeline by calling them, instead of copying the steps. Both are released together as `ci-v2.0.0`.
+Three reusable workflows (`on: workflow_call`). Any repo or environment can run the same pipeline by calling them, instead of copying the steps. The two Terraform templates were released as `ci-v2.0.0`, and the app build template as `ci-v2.1.0`.
 
 | Template | What it runs |
 |---|---|
 | `reusable-terraform-plan.yml` | Module tests, OIDC login, account ID mask, `fmt -check`, `validate`, `plan` and a Trivy scan of the plan |
 | `reusable-terraform-apply.yml` | OIDC login, account ID mask, `fmt -check`, `validate`, `plan` (or a destroy plan) to a file, then `apply` of that exact file. After a destroy, it can delete log groups that AWS recreated |
+| `reusable-app-build.yml` | Optional lint and unit tests, a BuildKit image build with a registry cache, a Trivy image scan, then a push only if the scan passes and it isn't a PR |
 
 A caller can't skip any step. The `reusable-` prefix marks the templates, since GitHub doesn't allow subfolders in `.github/workflows`. `plan.yml`, `deploy.yml` and `destroy.yml` are this repo's callers, and a working example of how to use the templates.
 
@@ -265,7 +271,58 @@ The full pinned `uses:` lines are in the `ci-v2.0.0` GitHub Release.
 | `destroy` | `false` | `true` = plan and apply a destroy |
 | `cleanup_log_groups` | `""` | Space-separated log groups to delete after a destroy, if AWS recreated them |
 
-Each template takes one secret, `aws_role_arn`, passed explicitly (no `secrets: inherit`), so it sees nothing else. The caller must grant `id-token: write`, or the OIDC login fails. Inputs reach scripts through `env`, not `${{ }}` inside `run`, so an input can't inject shell commands.
+Each Terraform template takes one secret, `aws_role_arn`, passed explicitly (no `secrets: inherit`), so it sees nothing else. The caller must grant `id-token: write`, or the OIDC login fails. Inputs reach scripts through `env`, not `${{ }}` inside `run`, so an input can't inject shell commands.
+
+**App build template, from another repo** ([working example](https://github.com/sheriffmj/example-voting-app/blob/main/.github/workflows/build.yml)):
+
+```yaml
+# build.yml
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [vote, result, worker]
+    uses: sheriffmj/sadia_vpc/.github/workflows/reusable-app-build.yml@<commit-sha> # ci-v2.1.0
+    with:
+      image_name: voting-app-${{ matrix.service }}
+      context: ${{ matrix.service }}
+      dockerfile: ${{ matrix.service }}/Dockerfile
+```
+
+The template has no permissions of its own, so the caller grants what its registry needs: `packages: write` for GHCR, or `id-token: write` for ECR.
+
+**App build inputs:**
+
+| Input | Default | What it does |
+|---|---|---|
+| `registry` | `ghcr` | `ghcr` (GITHUB_TOKEN), `ecr` (OIDC role) or `other` (username and token) |
+| `registry_host` | `""` | Registry host, for `other` only (for example `docker.io`) |
+| `aws_region` | `""` | AWS region, for `ecr` |
+| `image_name` | `""` (the repo name) | Image name. ghcr: under `ghcr.io/<owner>/`. ecr: the repository name. other: the path under the host |
+| `context` | `.` | Build context folder |
+| `dockerfile` | `Dockerfile` | Path to the Dockerfile |
+| `lint_command` | `""` | Lint command. Empty = skipped |
+| `test_command` | `""` | Unit test command. Empty = skipped |
+| `push` | `true` | Push after a passing scan. Never on PRs |
+| `cache` | `true` | Read the registry cache, and write it when pushing |
+| `cache_ref` | `""` | Cache location. Default `<image>:buildcache` |
+| `trivy_severity` | `HIGH,CRITICAL` | Severities Trivy checks |
+| `trivy_exit_code` | `"1"` | `1` = fail on findings, `0` = report only |
+
+Secrets, all optional: `aws_role_arn` for ECR, and `registry_username` and `registry_password` for other registries. Output: `image`, the full image reference with its commit SHA tag.
+
+PRs read the cache but never write it, so a PR, including one from a fork, can't change what main builds from. The cache lives in the registry, so ephemeral runners get it too.
 
 **Built in, not up to the caller:**
 
@@ -273,15 +330,17 @@ Each template takes one secret, `aws_role_arn`, passed explicitly (no `secrets: 
 - Applies are grouped per environment (`terraform-<environment>`) and never cancelled, so an apply and a destroy can't overlap, and a second deploy waits for the first.
 - The apply uses the plan file it just made, so what's applied is exactly what was planned in that run.
 - Trivy blocks on HIGH and CRITICAL unless a caller sets `trivy_exit_code: "0"`.
+- The app build template scans the image before any push, so an image that fails the scan never reaches the registry.
 
 **Versioning:**
 
 - Releases are tags named `ci-vMAJOR.MINOR.PATCH`. A new feature is a minor version, and a change that breaks callers is a major version.
 - `ci-v1.0.0`: the plan template, as `terraform-ci.yml`.
 - `ci-v2.0.0`: adds the apply template. Breaking: the plan template is renamed to `reusable-terraform-plan.yml`, and Trivy now blocks by default. To upgrade, change the path in `uses:` and fix or accept any HIGH or CRITICAL findings.
+- `ci-v2.1.0`: adds the app build template. Nothing changes for existing callers.
 - Pin by commit SHA, with the tag in a comment, the same rule as every other action. A tag ruleset blocks moving or deleting `ci-v*` tags, so a release always means the same code.
 - Upgrades are a deliberate PR that bumps the SHA (Dependabot can open those).
-- This repo calls the templates by local path (`./.github/workflows/reusable-terraform-*.yml`), so a PR that changes them is tested with its own changes before it's released.
+- This repo calls the Terraform templates by local path (`./.github/workflows/reusable-terraform-*.yml`), so a PR that changes them is tested with its own changes before it's released. The app build template has no caller here, so it's tested from the voting app fork, pinned to the commit under test.
 
 ## TODO
 
@@ -315,7 +374,14 @@ The infrastructure is up. Next is making the cluster something you'd actually ru
 - ~~Keep the account ID out of CI logs (role ARNs as secrets, account ID masked)~~ done
 - Deactivate, then delete, the old IAM user's access key
 - ~~Move sadia out of the management account into the `dev` account~~ done
-- Delete the old CI roles, OIDC provider and state key from the management account, once dev has deployed
+- ~~Delete the old CI roles, OIDC provider and state key from the management account, once dev has deployed~~ done
+- A lifecycle rule on the state bucket, to expire old state versions after a set time
+- A path filter on `deploy.yml`, so README-only changes don't start a deploy
+- Bump `actions/checkout` off its Node 20 version, pinned to the new SHA
+- ~~Reusable app build template, tested on a sample app~~ done (`ci-v2.1.0`). Next: auto-detect lint and test commands, fail when no tests are found unless a team opts out, a `runs_on` input, and dependency caching for pip, npm and NuGet
+- Base images: scheduled rebuilds without the cache, or digest pinning with Dependabot, so cached `apt-get upgrade` layers don't go stale
+- Trivy exceptions: report-only for a finding only through an approved exception with an expiry date
+- Pipeline metrics: build duration, failure rate, queue time and cache hit rate in Prometheus and Grafana
 - ~~Separate plan and apply roles, OIDC trust scoped to exact subjects~~ done
 - ~~Concurrency guard on deploy and destroy~~ done
 - Scope the apply role's permissions down from admin
