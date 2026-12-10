@@ -376,7 +376,6 @@ The infrastructure is up. Next is making the cluster something you'd actually ru
 - ~~Move sadia out of the management account into the `dev` account~~ done
 - ~~Delete the old CI roles, OIDC provider and state key from the management account, once dev has deployed~~ done
 - A lifecycle rule on the state bucket, to expire old state versions after a set time
-- A path filter on `deploy.yml`, so README-only changes don't start a deploy
 - Bump `actions/checkout` off its Node 20 version, pinned to the new SHA
 - ~~Reusable app build template, tested on a sample app~~ done (`ci-v2.1.0`). Next: auto-detect lint and test commands, fail when no tests are found unless a team opts out, a `runs_on` input, and dependency caching for pip, npm and NuGet
 - Base images: scheduled rebuilds without the cache, or digest pinning with Dependabot, so cached `apt-get upgrade` layers don't go stale
